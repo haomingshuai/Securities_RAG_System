@@ -12,6 +12,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import Optional
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -23,36 +24,53 @@ if str(PROJECT_ROOT) not in sys.path:
 # 本地开发：先读 .env；云端会被 Secrets / 环境变量覆盖
 load_dotenv(PROJECT_ROOT / ".env")
 
-from app.core.config import apply_runtime_secrets, get_settings, reload_settings
+from app.core.config import (
+    ConfigError,
+    apply_runtime_secrets,
+    get_settings,
+    mask_database_url,
+    reload_settings,
+    resolve_dashscope_api_key,
+    resolve_database_url,
+)
 from app.core.db import SessionLocal, reset_engine
 from app.core.qa_engine import QAEngine, QAResult
 
 
-def _bootstrap_streamlit_secrets() -> None:
-    """优先从 st.secrets 注入 DATABASE_URL / DASHSCOPE_API_KEY 等。"""
+def _get_st_secrets():
     try:
-        secrets = st.secrets
+        return st.secrets
     except Exception:
-        return
+        return None
 
-    # 显式优先：千问 Key
-    api_key = None
+
+def _bootstrap_streamlit_secrets() -> Optional[str]:
+    """
+    优先从 st.secrets 注入配置。
+    返回 None 表示成功；返回字符串表示错误信息（不要直接崩溃）。
+    """
+    secrets = _get_st_secrets()
+    if secrets is None:
+        return None
+
     try:
-        api_key = secrets["DASHSCOPE_API_KEY"]
-    except Exception:
-        try:
-            api_key = secrets.get("DASHSCOPE_API_KEY")  # type: ignore[attr-defined]
-        except Exception:
-            api_key = None
-    if api_key:
-        os.environ["DASHSCOPE_API_KEY"] = str(api_key).strip()
+        apply_runtime_secrets(secrets)
+        # 主动解析一次，尽早暴露配置问题
+        url = resolve_database_url(secrets)
+        os.environ["DATABASE_URL"] = url
+        api_key = resolve_dashscope_api_key(secrets)
+        if api_key:
+            os.environ["DASHSCOPE_API_KEY"] = api_key
+        reset_engine()
+        reload_settings()
+        return None
+    except ConfigError as exc:
+        return str(exc)
+    except Exception as exc:
+        return f"读取 Streamlit Secrets 失败: {exc}"
 
-    apply_runtime_secrets(secrets)
-    reset_engine()
-    reload_settings()
 
-
-_bootstrap_streamlit_secrets()
+_bootstrap_error = _bootstrap_streamlit_secrets()
 
 SOURCE_PATTERN = re.compile(
     r"【来源】\s*(.+?)（(?:第)?(\d+|未知)?页?）|"
@@ -314,32 +332,41 @@ def render_chunks(result: QAResult) -> None:
 @st.cache_resource(show_spinner=False)
 def get_engine_session():
     """进程级复用 settings；每次问答仍使用独立 DB session 更稳妥。"""
-    _bootstrap_streamlit_secrets()
+    err = _bootstrap_streamlit_secrets()
+    if err:
+        raise ConfigError(err)
     return get_settings()
 
 
-def _resolve_dashscope_api_key(settings) -> str:
-    """优先 st.secrets，其次 settings / 环境变量。"""
-    try:
-        secret_key = st.secrets["DASHSCOPE_API_KEY"]
-        if secret_key and str(secret_key).strip():
-            return str(secret_key).strip()
-    except Exception:
-        pass
-    return (settings.dashscope_api_key or os.getenv("DASHSCOPE_API_KEY", "")).strip()
-
-
 def ask_question(question: str) -> QAResult:
+    secrets = _get_st_secrets()
     settings = get_engine_session()
-    api_key = _resolve_dashscope_api_key(settings)
+
+    api_key = resolve_dashscope_api_key(secrets)
     if not api_key:
-        raise RuntimeError(
-            "未找到 DASHSCOPE_API_KEY：请在 Streamlit Secrets 或本地 .env 中配置。"
+        raise ConfigError(
+            "未找到 DASHSCOPE_API_KEY。请在 Streamlit Secrets 中配置：\n"
+            'DASHSCOPE_API_KEY = "sk-xxx"'
         )
-    # 覆盖到本次 settings，供 QAEngine 使用
     settings.dashscope_api_key = api_key
 
-    session = SessionLocal()
+    # 建连前再校验一次 DATABASE_URL（优先 secrets）
+    try:
+        db_url = resolve_database_url(secrets)
+        os.environ["DATABASE_URL"] = db_url
+    except ConfigError:
+        raise
+
+    try:
+        session = SessionLocal(secrets=secrets)
+    except ConfigError:
+        raise
+    except Exception as exc:
+        raise ConfigError(
+            f"数据库连接失败: {exc}\n"
+            f"DATABASE_URL 预览: {mask_database_url(os.getenv('DATABASE_URL', ''))}"
+        ) from exc
+
     try:
         engine = QAEngine(session=session, settings=settings)
         return engine.ask(question)
@@ -357,17 +384,28 @@ if "messages" not in st.session_state:
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
-settings = get_engine_session()
+settings = None
+settings_error = _bootstrap_error
+try:
+    settings = get_engine_session()
+except ConfigError as exc:
+    settings_error = str(exc)
+except Exception as exc:
+    settings_error = f"加载配置失败: {exc}"
+
 with st.sidebar:
     st.markdown("### 系统状态")
-    st.markdown(
-        f"""
-        <span class="meta-chip">Embedding · {settings.embedding_model}</span>
-        <span class="meta-chip">LLM · {settings.llm_model}</span>
-        <span class="meta-chip">Top-K · {settings.rag_top_k}</span>
-        """,
-        unsafe_allow_html=True,
-    )
+    if settings is not None:
+        st.markdown(
+            f"""
+            <span class="meta-chip">Embedding · {settings.embedding_model}</span>
+            <span class="meta-chip">LLM · {settings.llm_model}</span>
+            <span class="meta-chip">Top-K · {settings.rag_top_k}</span>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.warning("配置未就绪")
     st.markdown("---")
     st.markdown("**试试这样问**")
     examples = [
@@ -393,6 +431,17 @@ st.markdown(
     '<div class="hero-sub">基于公告向量检索 + 结构化财务数据 + 千问大模型，严格依据知识库作答并标注来源。</div>',
     unsafe_allow_html=True,
 )
+
+if settings_error:
+    st.error(
+        "数据库 / Secrets 配置有误，请先修复后再提问：\n\n"
+        f"{settings_error}"
+    )
+    st.info(
+        "Streamlit Secrets 示例（TOML）：\n\n"
+        'DATABASE_URL = "postgresql+psycopg2://postgres:密码@db.xxx.supabase.co:5432/postgres"\n'
+        'DASHSCOPE_API_KEY = "sk-xxx"'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +556,20 @@ if question:
                     if result.time_filter:
                         st.caption(f"时间过滤：{result.time_filter.describe()}")
 
+            except ConfigError as exc:
+                err = f"配置错误：{exc}"
+                st.session_state.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": err,
+                        "display_answer": err,
+                        "sources": [],
+                        "facts": [],
+                        "chunks": [],
+                    }
+                )
+                render_bubble("assistant", err)
+                st.error(err)
             except Exception as exc:
                 err = f"问答失败：{exc}"
                 st.session_state.messages.append(
