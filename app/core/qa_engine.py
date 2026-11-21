@@ -25,9 +25,13 @@ SYSTEM_PROMPT = """你是一名专业的证券公告问答助手。
 1. 用简洁、准确的中文给出结论；
 2. 如涉及金额/比率，尽量保留原文单位与口径；
 3. 结构化财务数据优先于文本切片；若结构化数据里已有与问题指标名称高度匹配的条目，必须直接采用，不得因存在其它相近指标而拒答；
-4. 若文本切片中已出现明确的时间、平台、表决票数等事实，必须据此作答，不得拒答；
-5. 只有在背景知识（结构化+切片）中确实找不到答案时，才回答「未在知识库中找到相关数据」，绝对不允许自己编造；
-6. 在答案末尾列出引用来源，格式为：【来源】公告名（第X页）；若仅有结构化数据，可写【来源】公告名（结构化财务数据）。"""
+4. 若同一指标同时存在「更正后数值」与「原数值」，必须采用更正后数值作为正式答案；
+5. 若命中了更正数据（条目标注 is_correction=true，或提供了 previous_value_raw），必须在回答末尾单独一行加上：
+   【特别提示】该数据已被最新的更正公告覆盖，原值为xxx
+   （xxx 填原值；有单位则带单位）。这是强制要求，不得省略；
+6. 若文本切片中已出现明确的时间、平台、表决票数等事实，必须据此作答，不得拒答；
+7. 只有在背景知识（结构化+切片）中确实找不到答案时，才回答「未在知识库中找到相关数据」，绝对不允许自己编造；
+8. 在答案末尾列出引用来源，格式为：【来源】公告名（第X页）；若仅有结构化数据，可写【来源】公告名（结构化财务数据）。"""
 
 # 「最新 + 财务」触发结构化优先检索
 FINANCIAL_QUERY_KEYWORDS = (
@@ -114,6 +118,10 @@ class StructuredFact:
     document_title: str
     page_number: Optional[int] = None
     yoy_change: Optional[float] = None
+    doc_status: Optional[str] = None
+    is_correction: bool = False
+    previous_value_raw: Optional[str] = None
+    previous_unit: Optional[str] = None
 
 
 @dataclass
@@ -184,7 +192,7 @@ def _clean_metric_name(name: str) -> str:
 
 
 def rank_structured_facts(question: str, facts: list[StructuredFact]) -> list[StructuredFact]:
-    """按与问题的匹配度重排，压制同比脏数据（如总资产=4.76）。"""
+    """按与问题的匹配度重排，压制同比脏数据（如总资产=4.76）；更正数据优先。"""
     q = question or ""
     preferred = extract_metric_keywords(q)
 
@@ -219,7 +227,14 @@ def rank_structured_facts(question: str, facts: list[StructuredFact]) -> list[St
         if "每股收益" in clean or "收益率" in clean:
             magnitude = 10
 
-        return (exact, magnitude, -len(clean))
+        # 更正公告数据绝对优先；已失效(superseded)垫底
+        status_boost = 0
+        if fact.is_correction or fact.doc_status == "corrected":
+            status_boost = 200
+        elif fact.doc_status == "superseded":
+            status_boost = -200
+
+        return (status_boost, exact, magnitude, -len(clean))
 
     return sorted(facts, key=score, reverse=True)
 
@@ -376,9 +391,17 @@ class QAEngine:
     # Structured financial_data lookup
     # ------------------------------------------------------------------
     def resolve_latest_report_period(self) -> Optional[str]:
-        """从 financial_data / 财报文档中解析最新报告期。"""
+        """从 financial_data / 财报文档中解析最新报告期（忽略已失效公告）。"""
         periods = self.session.execute(
-            text("SELECT DISTINCT report_period FROM financial_data WHERE report_period IS NOT NULL")
+            text(
+                """
+                SELECT DISTINCT f.report_period
+                FROM financial_data f
+                JOIN documents d ON d.id = f.document_id
+                WHERE f.report_period IS NOT NULL
+                  AND d.status <> 'superseded'
+                """
+            )
         ).scalars().all()
         if not periods:
             periods = self.session.execute(
@@ -386,7 +409,8 @@ class QAEngine:
                     """
                     SELECT DISTINCT report_period FROM documents
                     WHERE report_period IS NOT NULL
-                      AND doc_type = ANY(:types)
+                      AND status <> 'superseded'
+                      AND (doc_type = ANY(:types) OR status = 'corrected')
                     """
                 ),
                 {"types": list(_REPORT_DOC_TYPES)},
@@ -395,11 +419,95 @@ class QAEngine:
             return None
         return max(periods, key=period_sort_key)
 
+    def _row_to_structured_fact(self, row: Any) -> StructuredFact:
+        page = row.get("page_number")
+        page_num = int(page) if page and str(page).isdigit() else None
+        meta = row.get("extra_metadata") or {}
+        if isinstance(meta, str):
+            meta = {}
+        prev_raw = meta.get("previous_value_raw") if isinstance(meta, dict) else None
+        prev_unit = meta.get("previous_unit") if isinstance(meta, dict) else None
+        is_corr = bool(
+            (isinstance(meta, dict) and meta.get("is_correction"))
+            or row.get("doc_status") == "corrected"
+            or ("更正" in (row.get("document_title") or ""))
+        )
+        return StructuredFact(
+            report_period=row["report_period"],
+            metric_name=row["metric_name"],
+            metric_value=float(row["metric_value"])
+            if row["metric_value"] is not None
+            else None,
+            metric_value_raw=row["metric_value_raw"],
+            unit=row["unit"],
+            document_id=row["document_id"],
+            document_title=row["document_title"],
+            page_number=page_num,
+            yoy_change=float(row["yoy_change"])
+            if row["yoy_change"] is not None
+            else None,
+            doc_status=row.get("doc_status"),
+            is_correction=is_corr,
+            previous_value_raw=str(prev_raw) if prev_raw is not None else None,
+            previous_unit=str(prev_unit) if prev_unit is not None else None,
+        )
+
+    def _attach_superseded_previous_values(
+        self,
+        facts: list[StructuredFact],
+        period: Optional[str],
+    ) -> list[StructuredFact]:
+        """若更正条目缺少原值，从 superseded 原公告同名指标补齐。"""
+        need = [
+            f
+            for f in facts
+            if f.is_correction and not f.previous_value_raw and f.metric_name
+        ]
+        if not need:
+            return facts
+
+        params: dict[str, Any] = {}
+        name_likes = []
+        for i, f in enumerate(need):
+            key = f"n{i}"
+            name_likes.append(f"f.metric_name ILIKE :{key}")
+            params[key] = f"%{_clean_metric_name(f.metric_name)}%"
+        where = [
+            "d.status = 'superseded'",
+            "(" + " OR ".join(name_likes) + ")",
+        ]
+        if period:
+            where.append("f.report_period = :period")
+            params["period"] = period
+
+        sql = text(
+            f"""
+            SELECT f.metric_name, f.metric_value_raw, f.unit, f.report_period
+            FROM financial_data f
+            JOIN documents d ON d.id = f.document_id
+            WHERE {' AND '.join(where)}
+            ORDER BY f.id ASC
+            """
+        )
+        old_rows = self.session.execute(sql, params).mappings().all()
+        if not old_rows:
+            return facts
+
+        for fact in need:
+            clean = _clean_metric_name(fact.metric_name)
+            for old in old_rows:
+                old_clean = _clean_metric_name(old["metric_name"] or "")
+                if clean in old_clean or old_clean in clean or clean == old_clean:
+                    fact.previous_value_raw = old["metric_value_raw"]
+                    fact.previous_unit = old["unit"] or fact.unit
+                    break
+        return facts
+
     def query_structured_financials(
         self,
         time_filter: TimeFilter,
     ) -> list[StructuredFact]:
-        """按报告期 + 指标关键词查询 financial_data。"""
+        """按报告期 + 指标关键词查询 financial_data；更正数据优先，排除已失效原文主导结果。"""
         period = time_filter.report_period
         if time_filter.kind == "latest_financial" and not period:
             period = self.resolve_latest_report_period()
@@ -413,7 +521,10 @@ class QAEngine:
             return []
 
         params: dict[str, Any] = {}
-        where = ["1=1"]
+        where = [
+            # 主结果排除已被更正替代的旧公告
+            "d.status <> 'superseded'",
+        ]
 
         if period:
             where.append("f.report_period = :period")
@@ -441,13 +552,22 @@ class QAEngine:
                 f.unit,
                 f.yoy_change,
                 f.document_id,
+                f.extra_metadata AS extra_metadata,
                 d.title AS document_title,
+                d.status::text AS doc_status,
                 (f.extra_metadata ->> 'page_number') AS page_number
             FROM financial_data f
             JOIN documents d ON d.id = f.document_id
             WHERE {' AND '.join(where)}
-            ORDER BY length(f.metric_name) ASC, f.id ASC
-            LIMIT 20
+            ORDER BY
+              CASE d.status::text
+                WHEN 'corrected' THEN 0
+                WHEN 'original' THEN 1
+                ELSE 2
+              END,
+              length(f.metric_name) ASC,
+              f.id ASC
+            LIMIT 30
             """
         )
         rows = self.session.execute(sql, params).mappings().all()
@@ -455,74 +575,59 @@ class QAEngine:
         facts: list[StructuredFact] = []
         doc_ids: list[int] = []
         for row in rows:
-            # 过滤表格粘连产生的超长“指标名”
             if len(row["metric_name"] or "") > 40:
                 continue
-            page = row["page_number"]
-            page_num = int(page) if page and str(page).isdigit() else None
-            facts.append(
-                StructuredFact(
-                    report_period=row["report_period"],
-                    metric_name=row["metric_name"],
-                    metric_value=float(row["metric_value"])
-                    if row["metric_value"] is not None
-                    else None,
-                    metric_value_raw=row["metric_value_raw"],
-                    unit=row["unit"],
-                    document_id=row["document_id"],
-                    document_title=row["document_title"],
-                    page_number=page_num,
-                    yoy_change=float(row["yoy_change"])
-                    if row["yoy_change"] is not None
-                    else None,
-                )
-            )
+            fact = self._row_to_structured_fact(row)
+            facts.append(fact)
             if row["document_id"] not in doc_ids:
                 doc_ids.append(row["document_id"])
 
-        # 若全被长度过滤掉，回退用原始短名单前几条
         if not facts:
             for row in rows[:8]:
-                page = row["page_number"]
-                page_num = int(page) if page and str(page).isdigit() else None
-                facts.append(
-                    StructuredFact(
-                        report_period=row["report_period"],
-                        metric_name=row["metric_name"],
-                        metric_value=float(row["metric_value"])
-                        if row["metric_value"] is not None
-                        else None,
-                        metric_value_raw=row["metric_value_raw"],
-                        unit=row["unit"],
-                        document_id=row["document_id"],
-                        document_title=row["document_title"],
-                        page_number=page_num,
-                        yoy_change=float(row["yoy_change"])
-                        if row["yoy_change"] is not None
-                        else None,
-                    )
-                )
+                fact = self._row_to_structured_fact(row)
+                facts.append(fact)
                 if row["document_id"] not in doc_ids:
                     doc_ids.append(row["document_id"])
 
-        # 按问题匹配度重排，优先精确指标、压制同比脏数据
-        facts = rank_structured_facts(
+        facts = self._attach_superseded_previous_values(facts, period)
+
+        # 同指标去重：更正版优先保留
+        deduped: list[StructuredFact] = []
+        seen_metrics: set[str] = set()
+        for fact in rank_structured_facts(
             " ".join(time_filter.metric_keywords + [time_filter.label or ""]),
             facts,
-        )
-        # 若调用方稍后传入原问题更好；这里先按 keywords 排，ask() 会再排一次
+        ):
+            key = _clean_metric_name(fact.metric_name)
+            if key in seen_metrics and not fact.is_correction:
+                continue
+            if key in seen_metrics and fact.is_correction:
+                # 替换已有非更正条目
+                deduped = [x for x in deduped if _clean_metric_name(x.metric_name) != key]
+            seen_metrics.add(key)
+            deduped.append(fact)
+
+        facts = deduped
 
         if doc_ids:
-            time_filter.document_ids = doc_ids
+            # 更正文档排前面，便于向量检索锁定
+            corr_ids = [f.document_id for f in facts if f.is_correction]
+            time_filter.document_ids = list(dict.fromkeys(corr_ids + doc_ids))
         elif period:
-            # 即使指标未命中，也锁定该报告期对应的财报文档
             doc_rows = self.session.execute(
                 text(
                     """
                     SELECT id FROM documents
                     WHERE report_period = :period
-                      AND doc_type = ANY(:types)
-                    ORDER BY id
+                      AND status <> 'superseded'
+                      AND (
+                        doc_type = ANY(:types)
+                        OR status = 'corrected'
+                        OR title ILIKE '%更正%'
+                      )
+                    ORDER BY
+                      CASE status::text WHEN 'corrected' THEN 0 ELSE 1 END,
+                      id
                     """
                 ),
                 {"period": period, "types": list(_REPORT_DOC_TYPES)},
@@ -568,7 +673,10 @@ class QAEngine:
         top_k = top_k or self.settings.rag_top_k
         time_filter = time_filter or TimeFilter(kind="none", label="无时间过滤")
 
-        where_extra: list[str] = []
+        where_extra: list[str] = [
+            # 默认不检索已被更正替代的旧公告切片（更正公告本身 status=corrected 会保留）
+            "d.status <> 'superseded'",
+        ]
         params: dict[str, Any] = {"top_k": top_k}
 
         if time_filter.kind == "latest_financial":
@@ -810,9 +918,18 @@ class QAEngine:
                 if fact.yoy_change is not None:
                     yoy = f"｜同比={fact.yoy_change:.2%}"
                 page = f"第{fact.page_number}页" if fact.page_number else "结构化财务数据"
+                corr_flag = ""
+                if fact.is_correction or fact.doc_status == "corrected":
+                    corr_flag = "｜is_correction=true｜【更正后数值·请优先采信】"
+                    if fact.previous_value_raw:
+                        pu = fact.previous_unit or unit or ""
+                        corr_flag += (
+                            f"｜previous_value_raw={fact.previous_value_raw}{pu}"
+                        )
                 s_parts.append(
                     f"[财务{i}] {fact.metric_name} = {val}{unit}｜报告期={fact.report_period}"
-                    f"{yoy}｜来源：{fact.document_title}（{page}）"
+                    f"{yoy}{corr_flag}｜status={fact.doc_status or '-'}｜"
+                    f"来源：{fact.document_title}（{page}）"
                 )
             structured_block = "\n".join(s_parts)
         else:
@@ -851,10 +968,13 @@ class QAEngine:
             "【硬性要求】\n"
             "1. 若结构化数据中存在与问题指标同名或高度相近的条目（如问资产总计则用「资产总计」，"
             "不要被「总资产=4.76」这类同比脏数据干扰），必须直接给出该数值。\n"
-            "2. 若文本切片中已写明表决票数、会议时间、召开平台等，必须直接引用作答。\n"
-            "3. 只有在结构化数据与文本切片都确实没有答案时，才回答「未在知识库中找到相关数据」，"
+            "2. 若条目标注 is_correction=true 或含 previous_value_raw，必须采用更正后数值作答，"
+            "并在回答末尾单独一行写：【特别提示】该数据已被最新的更正公告覆盖，原值为xxx"
+            "（xxx=previous_value_raw，带单位）。此提示强制输出，不得省略。\n"
+            "3. 若文本切片中已写明表决票数、会议时间、召开平台等，必须直接引用作答。\n"
+            "4. 只有在结构化数据与文本切片都确实没有答案时，才回答「未在知识库中找到相关数据」，"
             "绝对不允许自己编造。\n"
-            "4. 有明确依据时，在结尾给出【来源】引用（公告名+页码）。"
+            "5. 有明确依据时，在结尾给出【来源】引用（公告名+页码）。"
         )
 
     def generate(self, prompt: str) -> str:

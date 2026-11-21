@@ -117,7 +117,36 @@ def title_from_filename(path: Path) -> str:
     return stem
 
 
-def infer_doc_type(title: str) -> str:
+_CN_QUARTER_MAP = {
+    "一": "1",
+    "二": "2",
+    "三": "3",
+    "四": "4",
+    "1": "1",
+    "2": "2",
+    "3": "3",
+    "4": "4",
+}
+
+# 更正公告可能对应的原报告类型
+_REPORT_DOC_TYPES = ("quarterly_report", "annual_report", "interim_report")
+
+
+def is_correction_announcement(title: str, text_sample: str = "") -> bool:
+    """识别更正公告（标题或正文含「更正公告」/「现更正为」等）。"""
+    blob = f"{title}\n{(text_sample or '')[:3000]}"
+    if "更正公告" in blob:
+        return True
+    if "更正" in title and ("报告" in title or "公告" in title):
+        return True
+    if re.search(r"现更正为|对相关数据更正|更正如下", blob):
+        return True
+    return False
+
+
+def infer_doc_type(title: str, text_sample: str = "") -> str:
+    if is_correction_announcement(title, text_sample):
+        return "correction"
     if "季报" in title or "季度报告" in title:
         return "quarterly_report"
     if "年报" in title or "年度报告" in title:
@@ -138,8 +167,7 @@ def infer_report_period(title: str, text_sample: str = "") -> Optional[str]:
     m = re.search(r"(20\d{2})\s*年\s*第?\s*([一二三四1-4])\s*季度", blob)
     if m:
         year = m.group(1)
-        q_map = {"一": "1", "二": "2", "三": "3", "四": "4", "1": "1", "2": "2", "3": "3", "4": "4"}
-        return f"{year}Q{q_map[m.group(2)]}"
+        return f"{year}Q{_CN_QUARTER_MAP[m.group(2)]}"
     m = re.search(r"(20\d{2})\s*年\s*半年度", blob)
     if m:
         return f"{m.group(1)}H1"
@@ -150,6 +178,131 @@ def infer_report_period(title: str, text_sample: str = "") -> Optional[str]:
     if m:
         return m.group(1)
     return None
+
+
+def extract_correction_target_period(title: str, text_sample: str = "") -> Optional[str]:
+    """从更正公告中提取被更正报告的报告期。"""
+    blob = f"{title}\n{(text_sample or '')[:4000]}"
+    # 关于2026年第三季度报告的更正 / 《2026年第三季度报告》
+    m = re.search(
+        r"(20\d{2})\s*年\s*第?\s*([一二三四1-4])\s*季度\s*报告",
+        blob,
+    )
+    if m:
+        return f"{m.group(1)}Q{_CN_QUARTER_MAP[m.group(2)]}"
+    m = re.search(r"(20\d{2})\s*年\s*半年度\s*报告", blob)
+    if m:
+        return f"{m.group(1)}H1"
+    m = re.search(r"(20\d{2})\s*年\s*年度报告", blob)
+    if m:
+        return m.group(1)
+    return infer_report_period(title, text_sample)
+
+
+def extract_correction_metric_rows(
+    text: str,
+    default_period: Optional[str],
+) -> list[ParsedTableRow]:
+    """
+    从更正公告正文解析「原值 / 更正后」指标。
+
+    例：
+      原报告中“归属于上市公司股东的净利润”为：66,898,804,746.17元。
+      现更正为：66,898,800,000.00元
+    """
+    if not text:
+        return []
+
+    rows: list[ParsedTableRow] = []
+    # 允许跨行：原报告中…为：数字 … 现更正为：数字
+    pattern = re.compile(
+        r"原报告中\s*[「“\"]?\s*(?P<name>[^」”\"为：:]{2,64}?)\s*[」”\"]?\s*为\s*[：:]\s*"
+        r"(?P<old>-?[\d,，]+(?:\.\d+)?)\s*(?P<old_unit>元|万元|亿元)?\s*[。．.\s]*"
+        r".{0,80}?"
+        r"现更正为\s*[：:]\s*(?P<new>-?[\d,，]+(?:\.\d+)?)\s*(?P<new_unit>元|万元|亿元)?",
+        re.S,
+    )
+    for m in pattern.finditer(text):
+        name = re.sub(r"\s+", "", m.group("name")).strip("：:，,。.")
+        old_raw = m.group("old").replace("，", ",")
+        new_raw = m.group("new").replace("，", ",")
+        unit = m.group("new_unit") or m.group("old_unit") or "元"
+        rows.append(
+            ParsedTableRow(
+                metric_name=name[:128],
+                metric_value=parse_number(new_raw),
+                metric_value_raw=new_raw,
+                unit=unit,
+                report_period=default_period or "unknown",
+                extra_metadata={
+                    "source": "correction_announcement",
+                    "is_correction": True,
+                    "previous_value_raw": old_raw,
+                    "previous_value": parse_number(old_raw),
+                    "previous_unit": m.group("old_unit") or unit,
+                },
+            )
+        )
+    return rows
+
+
+def find_original_documents(
+    session: Session,
+    company_id: int,
+    report_period: Optional[str],
+) -> list[Document]:
+    """查找同公司、同报告期、尚未失效的原报告（非更正公告）。"""
+    q = (
+        session.query(Document)
+        .filter(Document.company_id == company_id)
+        .filter(Document.status != DocumentStatus.SUPERSEDED)
+        .filter(Document.status != DocumentStatus.CORRECTED)
+        .filter(~Document.title.contains("更正"))
+    )
+    if report_period:
+        q = q.filter(Document.report_period == report_period)
+    # 优先财报类；若无类型限制则仍按报告期匹配
+    candidates = q.order_by(Document.id.asc()).all()
+    preferred = [
+        d
+        for d in candidates
+        if (d.doc_type in _REPORT_DOC_TYPES)
+        or ("季度报告" in (d.title or ""))
+        or ("年度报告" in (d.title or ""))
+        or ("半年度报告" in (d.title or ""))
+    ]
+    return preferred or candidates
+
+
+def supersede_original_documents(
+    session: Session,
+    correction_doc: Document,
+    originals: list[Document],
+) -> list[int]:
+    """将原报告标记为 superseded，并挂上 original_doc_id。"""
+    superseded_ids: list[int] = []
+    primary_id: Optional[int] = None
+    for orig in originals:
+        if orig.id == correction_doc.id:
+            continue
+        orig.status = DocumentStatus.SUPERSEDED
+        meta = dict(orig.extra_metadata or {})
+        meta["superseded_by"] = correction_doc.id
+        meta["superseded_by_title"] = correction_doc.title
+        orig.extra_metadata = meta
+        superseded_ids.append(orig.id)
+        if primary_id is None:
+            primary_id = orig.id
+        logger.info(
+            "更正链：原公告 id=%s (%s) → SUPERSEDED，由更正公告 id=%s 覆盖",
+            orig.id,
+            orig.title,
+            correction_doc.id,
+        )
+    if primary_id is not None:
+        correction_doc.original_doc_id = primary_id
+    session.flush()
+    return superseded_ids
 
 
 def infer_publish_date(title: str, text_sample: str = "") -> Optional[date]:
@@ -488,12 +641,23 @@ def persist_document(
     report_period: Optional[str],
     publish_date: Optional[date],
     relative_path: str,
+    *,
+    is_correction: bool = False,
+    text_sample: str = "",
+    extra_metadata: Optional[dict[str, Any]] = None,
 ) -> Document:
-    status = DocumentStatus.CORRECTED if "更正" in title else DocumentStatus.ORIGINAL
+    status = (
+        DocumentStatus.CORRECTED
+        if is_correction or is_correction_announcement(title, text_sample)
+        else DocumentStatus.ORIGINAL
+    )
+    meta = {"source_filename": pdf_path.name}
+    if extra_metadata:
+        meta.update(extra_metadata)
     doc = Document(
         company_id=company.id,
         title=title,
-        doc_type=infer_doc_type(title),
+        doc_type=infer_doc_type(title, text_sample),
         publish_date=publish_date,
         report_period=report_period,
         status=status,
@@ -502,7 +666,7 @@ def persist_document(
         file_hash=file_hash,
         page_count=page_count,
         raw_text_extracted=True,
-        extra_metadata={"source_filename": pdf_path.name},
+        extra_metadata=meta,
     )
     session.add(doc)
     session.flush()
@@ -537,8 +701,26 @@ class PDFParseService:
 
         title = title_from_filename(pdf_path)
         page_blocks, financial_rows, page_count, sample = parse_pdf_pages(pdf_path)
-        report_period = infer_report_period(title, sample)
+        full_text = "\n".join(b.text for b in page_blocks) if page_blocks else sample
+
+        is_correction = is_correction_announcement(title, sample)
+        if is_correction:
+            report_period = extract_correction_target_period(title, sample)
+        else:
+            report_period = infer_report_period(title, sample)
         publish_date = infer_publish_date(title, sample)
+
+        # 更正公告：从正文抽取「原值→更正值」
+        correction_rows: list[ParsedTableRow] = []
+        if is_correction:
+            correction_rows = extract_correction_metric_rows(full_text or sample, report_period)
+            if correction_rows:
+                financial_rows = correction_rows + list(financial_rows)
+                logger.info(
+                    "更正公告解析到 %s 条更正指标，目标报告期=%s",
+                    len(correction_rows),
+                    report_period,
+                )
 
         # 补全财务行的默认报告期
         for row in financial_rows:
@@ -561,7 +743,26 @@ class PDFParseService:
             report_period,
             publish_date,
             relative_path=relative.replace("\\", "/"),
+            is_correction=is_correction,
+            text_sample=sample,
+            extra_metadata={
+                "is_correction": is_correction,
+                "correction_target_period": report_period if is_correction else None,
+            },
         )
+
+        # 更正链：把同报告期原公告标为 SUPERSEDED，并自关联
+        superseded_ids: list[int] = []
+        if is_correction and report_period:
+            originals = find_original_documents(
+                self.session, company.id, report_period
+            )
+            superseded_ids = supersede_original_documents(
+                self.session, document, originals
+            )
+            meta = dict(document.extra_metadata or {})
+            meta["superseded_original_ids"] = superseded_ids
+            document.extra_metadata = meta
 
         # --- financial_data ---
         fin_count = 0
@@ -618,23 +819,43 @@ class PDFParseService:
                         "page_number": chunk["page_number"],
                         "report_period": report_period,
                         "stock_code": company.stock_code,
+                        "is_correction": is_correction,
+                        "document_status": (
+                            DocumentStatus.CORRECTED.value
+                            if is_correction
+                            else DocumentStatus.ORIGINAL.value
+                        ),
                     },
                 )
             )
 
         self.session.commit()
+        msg = "ok"
+        if is_correction:
+            msg = (
+                f"更正公告已入库；已将原公告 {superseded_ids or '[]'} "
+                f"标记为 superseded；报告期={report_period}"
+            )
         return ParseResult(
             document_id=document.id,
             title=title,
             financial_rows=fin_count,
             chunks=len(chunk_dicts),
             skipped=False,
-            message="ok",
+            message=msg,
         )
 
     def process_directory(self, directory: Optional[Path] = None) -> list[ParseResult]:
         directory = directory or self.settings.raw_pdfs_dir
         pdfs = sorted(directory.glob("*.pdf"))
+        # 更正公告放最后处理，确保能挂到已入库的原报告
+        pdfs = sorted(
+            pdfs,
+            key=lambda p: (
+                1 if ("更正" in p.stem or "更正" in p.name) else 0,
+                p.name,
+            ),
+        )
         if not pdfs:
             logger.warning("目录中没有 PDF: %s", directory)
             return []
