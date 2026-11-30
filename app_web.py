@@ -122,8 +122,8 @@ NAV_ITEMS = ["核心端-投研阅读器", "盘后速查", "桌面速查", "管�
 # Page config & CSS
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="证券公告智能问答",
-    page_icon="📄",
+    page_title="Securities RAG · 证券公告智能问答",
+    page_icon="◆",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -131,78 +131,321 @@ st.set_page_config(
 st.markdown(
     """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Sora:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;700&display=swap');
+
+:root {
+  --ink: #0b1220;
+  --ink-soft: #152238;
+  --panel: rgba(255,255,255,0.78);
+  --line: rgba(15,23,42,0.08);
+  --gold: #c4a35a;
+  --gold-soft: #e8d5a3;
+  --jade: #0f766e;
+  --mist: #8b9bb4;
+  --text: #132033;
+}
 
 html, body, [class*="css"] {
-  font-family: "Noto Sans SC", "DM Sans", sans-serif;
+  font-family: "Sora", "Noto Sans SC", sans-serif;
 }
+
 .stApp {
-  background:
-    radial-gradient(1200px 600px at 10% -10%, #dbeafe 0%, transparent 55%),
-    radial-gradient(900px 500px at 100% 0%, #fef3c7 0%, transparent 50%),
-    linear-gradient(180deg, #f8fafc 0%, #eef2ff 100%);
+  background-color: #0b1220;
+  background-image:
+    radial-gradient(ellipse 80% 55% at 15% -10%, rgba(196,163,90,0.22), transparent 55%),
+    radial-gradient(ellipse 70% 50% at 95% 5%, rgba(15,118,110,0.18), transparent 50%),
+    radial-gradient(ellipse 60% 40% at 50% 100%, rgba(37,99,235,0.12), transparent 55%),
+    linear-gradient(165deg, #070b14 0%, #101a2e 48%, #0d1628 100%);
+  background-attachment: fixed;
 }
+.stApp::before {
+  content: "";
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background-image:
+    linear-gradient(rgba(232,213,163,0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(232,213,163,0.03) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, black, transparent);
+}
+
+[data-testid="stAppViewContainer"] > .main {
+  position: relative; z-index: 1;
+  background: transparent !important;
+}
+[data-testid="stHeader"] {
+  background: rgba(7,11,20,0.65) !important;
+  backdrop-filter: blur(12px);
+}
+.block-container { padding-top: 1.4rem !important; max-width: 1180px; }
+.stMarkdown, .stCaption, label, p, h1, h2, h3, h4 { color: #e8eef7; }
+div[data-testid="stExpander"] {
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(232,213,163,0.16);
+  border-radius: 14px;
+}
+
 section[data-testid="stSidebar"] {
-  background: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
+  background:
+    linear-gradient(180deg, rgba(11,18,32,0.98) 0%, rgba(16,26,46,0.98) 100%) !important;
+  border-right: 1px solid rgba(232,213,163,0.12);
+  backdrop-filter: blur(16px);
 }
-section[data-testid="stSidebar"] * { color: #e2e8f0 !important; }
-section[data-testid="stSidebar"] .stRadio label { font-weight: 500; }
+section[data-testid="stSidebar"] * { color: #d7deea !important; }
+section[data-testid="stSidebar"] .stRadio label {
+  font-weight: 500; letter-spacing: 0.01em;
+  padding: 0.35rem 0.2rem;
+  border-radius: 8px;
+  transition: background 0.2s ease, color 0.2s ease;
+}
+section[data-testid="stSidebar"] .stRadio label:hover {
+  background: rgba(196,163,90,0.08);
+}
+section[data-testid="stSidebar"] [data-baseweb="radio"] > div:first-child {
+  background: transparent !important;
+}
+
 .nav-brand {
-  font-size: 1.15rem; font-weight: 700; letter-spacing: 0.02em;
-  color: #f8fafc !important; margin-bottom: 0.2rem;
+  font-family: "Instrument Serif", Georgia, serif !important;
+  font-size: 1.55rem; font-weight: 400; letter-spacing: 0.03em;
+  color: #f6f0e4 !important; margin-bottom: 0.15rem;
+  animation: brandIn 0.7s ease both;
 }
-.nav-hint { font-size: 0.8rem; color: #94a3b8 !important; margin-bottom: 0.8rem; }
+.nav-brand span {
+  color: var(--gold) !important; font-style: italic;
+}
+.nav-hint {
+  font-size: 0.78rem; color: #8b9bb4 !important; margin-bottom: 1rem;
+  letter-spacing: 0.04em; text-transform: uppercase;
+}
 .meta-chip {
-  display: inline-block; margin: 0.15rem 0.25rem 0.15rem 0;
-  padding: 0.2rem 0.55rem; border-radius: 999px;
-  background: #1e3a5f; color: #bfdbfe !important; font-size: 0.75rem;
+  display: inline-block; margin: 0.18rem 0.28rem 0.18rem 0;
+  padding: 0.22rem 0.65rem; border-radius: 999px;
+  background: rgba(196,163,90,0.12);
+  border: 1px solid rgba(196,163,90,0.28);
+  color: #e8d5a3 !important; font-size: 0.72rem; letter-spacing: 0.02em;
+}
+
+.hero-shell {
+  position: relative; margin-bottom: 1.35rem; padding: 1.1rem 0 0.2rem;
+  animation: riseIn 0.55s ease both;
+}
+.hero-kicker {
+  display: inline-flex; align-items: center; gap: 0.45rem;
+  font-size: 0.72rem; letter-spacing: 0.16em; text-transform: uppercase;
+  color: #9a7b3c; margin-bottom: 0.45rem;
+}
+.hero-kicker::before {
+  content: ""; width: 18px; height: 1px; background: var(--gold);
 }
 .hero-title {
-  font-size: 1.75rem; font-weight: 700; color: #0f172a; margin-bottom: 0.25rem;
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: clamp(1.9rem, 3vw, 2.45rem); font-weight: 400;
+  color: #f4efe6; margin: 0 0 0.35rem 0; line-height: 1.15;
+  text-shadow: 0 8px 30px rgba(0,0,0,0.25);
 }
-.hero-sub { color: #64748b; margin-bottom: 1.2rem; }
+.hero-sub {
+  color: #9aa8bd; margin: 0; max-width: 42rem; line-height: 1.55; font-size: 0.95rem;
+}
+
 .bubble-user, .bubble-assistant {
-  padding: 0.9rem 1.1rem; border-radius: 14px; margin: 0.55rem 0;
-  line-height: 1.55; box-shadow: 0 1px 2px rgba(15,23,42,0.06);
+  padding: 1rem 1.15rem; border-radius: 16px; margin: 0.65rem 0;
+  line-height: 1.6; animation: riseIn 0.35s ease both;
 }
 .bubble-user {
-  background: #1d4ed8; color: #fff; margin-left: 18%;
+  background: linear-gradient(135deg, #1a4d45 0%, #0f766e 100%);
+  color: #f0fdfa; margin-left: 16%;
+  box-shadow: 0 10px 28px rgba(15,118,110,0.25);
 }
 .bubble-assistant {
-  background: #ffffff; color: #0f172a; margin-right: 12%;
-  border: 1px solid #e2e8f0;
+  background: rgba(255,255,255,0.92); color: var(--text); margin-right: 10%;
+  border: 1px solid rgba(255,255,255,0.65);
+  box-shadow: 0 12px 32px rgba(0,0,0,0.12);
+  backdrop-filter: blur(10px);
 }
 .source-pill {
-  display: inline-block; margin: 0.2rem 0.35rem 0.2rem 0;
-  padding: 0.25rem 0.65rem; border-radius: 999px;
-  background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0;
-  font-size: 0.85rem;
+  display: inline-block; margin: 0.25rem 0.4rem 0.25rem 0;
+  padding: 0.28rem 0.75rem; border-radius: 999px;
+  background: rgba(15,118,110,0.12); color: #0f766e;
+  border: 1px solid rgba(15,118,110,0.28); font-size: 0.82rem;
 }
-.chunk-card, .fact-row, .metric-card, .stat-card {
-  background: #fff; border: 1px solid #e2e8f0; border-radius: 12px;
-  padding: 0.85rem 1rem; margin: 0.4rem 0;
+
+.chunk-card, .fact-row, .metric-card, .stat-card, .quick-wrap {
+  background: rgba(255,255,255,0.9);
+  border: 1px solid rgba(255,255,255,0.55);
+  border-radius: 16px; padding: 1rem 1.1rem; margin: 0.45rem 0;
+  box-shadow: 0 14px 40px rgba(0,0,0,0.12);
+  backdrop-filter: blur(12px);
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
 }
-.chunk-card h4 { margin: 0 0 0.35rem 0; font-size: 0.95rem; }
-.chunk-card .meta, .metric-card .sub, .stat-card .l { color: #64748b; font-size: 0.8rem; }
+.metric-card:hover, .stat-card:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 18px 48px rgba(0,0,0,0.18);
+}
+.chunk-card h4 { margin: 0 0 0.35rem 0; font-size: 0.95rem; color: #132033; }
+.chunk-card .meta, .metric-card .sub, .stat-card .l { color: #6b7c93; font-size: 0.78rem; }
 .chunk-card .body { white-space: pre-wrap; font-size: 0.88rem; color: #334155; }
-.metric-card .label { font-size: 0.85rem; color: #475569; }
-.metric-card .value { font-size: 1.35rem; font-weight: 700; color: #0f172a; margin: 0.25rem 0; }
-.metric-card.corrected { border-color: #f59e0b; background: #fffbeb; }
-.stat-card .n { font-size: 1.5rem; font-weight: 700; color: #1d4ed8; }
-.login-wrap {
-  max-width: 420px; margin: 6vh auto 0; padding: 2rem 1.75rem;
-  background: rgba(255,255,255,0.92); border: 1px solid #e2e8f0;
-  border-radius: 18px; box-shadow: 0 20px 50px rgba(15,23,42,0.08);
+.metric-card .label {
+  font-size: 0.78rem; letter-spacing: 0.06em; text-transform: uppercase; color: #6b7c93;
 }
-.login-brand {
-  font-size: 1.6rem; font-weight: 700; color: #0f172a; text-align: center;
+.metric-card .value {
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: 1.7rem; font-weight: 400; color: #0b1220; margin: 0.3rem 0;
 }
-.login-sub {
-  text-align: center; color: #64748b; margin: 0.35rem 0 1.4rem; font-size: 0.92rem;
+.metric-card.corrected {
+  border-color: rgba(196,163,90,0.55);
+  background: linear-gradient(160deg, #fffdf7 0%, #f8efd8 100%);
 }
-.quick-wrap {
-  background: #fff; border: 1px solid #e2e8f0; border-radius: 14px;
-  padding: 1.2rem; max-width: 720px;
+.stat-card .n {
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: 1.85rem; font-weight: 400; color: #0f766e;
+}
+.quick-wrap { max-width: 760px; padding: 1.35rem; }
+
+/* 豆包式桌面速查 */
+.doubao-stage {
+  min-height: 62vh; display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  animation: riseIn 0.5s ease both; padding: 1rem 0 2rem;
+}
+.doubao-avatar {
+  width: 64px; height: 64px; border-radius: 20px;
+  background: linear-gradient(145deg, #c4a35a 0%, #0f766e 100%);
+  display: flex; align-items: center; justify-content: center;
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: 1.6rem; color: #0b1220; margin-bottom: 1.1rem;
+  box-shadow: 0 16px 40px rgba(196,163,90,0.28);
+}
+.doubao-hello {
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: clamp(1.8rem, 3.2vw, 2.4rem); color: #f4efe6;
+  text-align: center; margin: 0 0 0.45rem; line-height: 1.2;
+}
+.doubao-desc {
+  color: #8b9bb4; text-align: center; font-size: 0.95rem;
+  margin: 0 0 1.5rem; max-width: 28rem;
+}
+.doubao-chips {
+  display: flex; flex-wrap: wrap; gap: 0.65rem;
+  justify-content: center; max-width: 720px; margin: 0 auto 1.2rem;
+}
+.doubao-chip {
+  padding: 0.7rem 1rem; border-radius: 16px;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(232,213,163,0.18);
+  color: #e8eef7; font-size: 0.88rem; line-height: 1.35;
+  backdrop-filter: blur(10px);
+  transition: background 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
+}
+.doubao-chip:hover {
+  background: rgba(196,163,90,0.14);
+  border-color: rgba(196,163,90,0.4);
+  transform: translateY(-2px);
+}
+.doubao-thread {
+  max-width: 820px; margin: 0 auto 1rem; width: 100%;
+}
+.doubao-composer {
+  max-width: 820px; margin: 0 auto; width: 100%;
+  padding: 0.85rem 1rem; border-radius: 22px;
+  background: rgba(255,255,255,0.1);
+  border: 1px solid rgba(232,213,163,0.22);
+  box-shadow: 0 16px 48px rgba(0,0,0,0.22);
+  backdrop-filter: blur(14px);
+}
+
+/* Login stage */
+.login-stage {
+  position: relative; min-height: 78vh;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  animation: riseIn 0.7s ease both;
+}
+.login-orb {
+  position: absolute; width: 280px; height: 280px; border-radius: 50%;
+  filter: blur(40px); opacity: 0.55; pointer-events: none;
+  animation: drift 8s ease-in-out infinite alternate;
+}
+.login-orb.a {
+  top: 8%; left: 18%;
+  background: radial-gradient(circle, rgba(196,163,90,0.45), transparent 70%);
+}
+.login-orb.b {
+  bottom: 12%; right: 16%;
+  background: radial-gradient(circle, rgba(15,118,110,0.4), transparent 70%);
+  animation-delay: -3s;
+}
+.login-brand-mark {
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: clamp(2.6rem, 5vw, 3.6rem); color: #f7f1e6;
+  text-align: center; line-height: 1.05; margin: 0 0 0.55rem;
+  letter-spacing: 0.01em;
+}
+.login-brand-mark em {
+  font-style: italic; color: var(--gold-soft);
+}
+.login-tagline {
+  text-align: center; color: #9aa8bd; font-size: 0.98rem;
+  margin: 0 0 1.6rem; letter-spacing: 0.02em;
+}
+.login-panel {
+  width: min(420px, 92vw);
+  padding: 1.55rem 1.45rem 1.35rem;
+  border-radius: 22px;
+  background: linear-gradient(160deg, rgba(255,255,255,0.14), rgba(255,255,255,0.05));
+  border: 1px solid rgba(232,213,163,0.22);
+  box-shadow:
+    0 30px 80px rgba(0,0,0,0.35),
+    inset 0 1px 0 rgba(255,255,255,0.12);
+  backdrop-filter: blur(18px);
+}
+.login-panel-title {
+  color: #e8d5a3; font-size: 0.72rem; letter-spacing: 0.18em;
+  text-transform: uppercase; margin-bottom: 0.85rem; text-align: center;
+}
+.login-foot {
+  margin-top: 1.1rem; text-align: center; color: #6f7f96; font-size: 0.78rem;
+}
+
+div[data-testid="stForm"] {
+  background: transparent !important;
+  border: none !important;
+}
+.stButton > button[kind="primary"],
+div[data-testid="stFormSubmitButton"] button {
+  background: linear-gradient(135deg, #b8943f 0%, #d4b56a 48%, #a67c2a 100%) !important;
+  color: #1a1205 !important; border: none !important;
+  font-weight: 600 !important; letter-spacing: 0.04em;
+  box-shadow: 0 10px 28px rgba(196,163,90,0.35) !important;
+  transition: transform 0.2s ease, box-shadow 0.2s ease !important;
+}
+.stButton > button[kind="primary"]:hover,
+div[data-testid="stFormSubmitButton"] button:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 14px 34px rgba(196,163,90,0.45) !important;
+}
+
+[data-testid="stChatInput"] {
+  background: rgba(255,255,255,0.9) !important;
+  border: 1px solid rgba(232,213,163,0.35) !important;
+  border-radius: 16px !important;
+  box-shadow: 0 12px 36px rgba(0,0,0,0.16) !important;
+}
+
+@keyframes riseIn {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes brandIn {
+  from { opacity: 0; transform: translateY(6px); letter-spacing: 0.12em; }
+  to { opacity: 1; transform: translateY(0); letter-spacing: 0.03em; }
+}
+@keyframes drift {
+  from { transform: translate(0,0) scale(1); }
+  to { transform: translate(18px,-12px) scale(1.08); }
+}
+
+@media (max-width: 768px) {
+  .bubble-user, .bubble-assistant { margin-left: 0; margin-right: 0; }
+  .hero-title { font-size: 1.7rem; }
 }
 </style>
 """,
@@ -220,6 +463,7 @@ def _ensure_session_keys() -> None:
         "user_label": "",
         "auth_token": "",
         "messages": [],
+        "desktop_messages": [],
         "nav_page": NAV_ITEMS[0],
         "login_error": "",
     }
@@ -234,43 +478,70 @@ def do_logout() -> None:
     st.session_state.user_label = ""
     st.session_state.auth_token = ""
     st.session_state.messages = []
+    st.session_state.desktop_messages = []
     st.session_state.login_error = ""
 
 
 def render_login_page() -> None:
     st.markdown(
         """
-        <div class="login-wrap">
-          <div class="login-brand">Securities RAG</div>
-          <div class="login-sub">证券公告智能问答系统 · 请先登录</div>
+        <div class="login-stage">
+          <div class="login-orb a"></div>
+          <div class="login-orb b"></div>
+          <div class="login-brand-mark">Securities <em>RAG</em></div>
+          <p class="login-tagline">结构化财务检索 · 向量语义召回 · 时间感知路由</p>
+          <div class="login-panel">
+            <div class="login-panel-title">Secure Access</div>
+          </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.form("login_form", clear_on_submit=False):
-        username = st.text_input("账号", placeholder="请输入账号")
-        password = st.text_input("密码", type="password", placeholder="请输入密码")
-        submitted = st.form_submit_button("登录", type="primary", use_container_width=True)
+    # 表单叠在面板视觉区下方，保持 Streamlit 交互
+    left, mid, right = st.columns([1, 1.15, 1])
+    with mid:
+        with st.form("login_form", clear_on_submit=False):
+            username = st.text_input("账号", placeholder="请输入账号")
+            password = st.text_input("密码", type="password", placeholder="请输入密码")
+            submitted = st.form_submit_button("进入系统", type="primary", use_container_width=True)
 
-    if submitted:
-        user = authenticate(username, password)
-        if user:
-            st.session_state.authenticated = True
-            st.session_state.user_name = user.username
-            st.session_state.user_label = user.label
-            st.session_state.auth_token = session_token(user.username)
-            st.session_state.login_error = ""
-            st.rerun()
-        else:
-            st.session_state.login_error = "账号或密码错误"
+        if submitted:
+            user = authenticate(username, password)
+            if user:
+                st.session_state.authenticated = True
+                st.session_state.user_name = user.username
+                st.session_state.user_label = user.label
+                st.session_state.auth_token = session_token(user.username)
+                st.session_state.login_error = ""
+                st.rerun()
+            else:
+                st.session_state.login_error = "账号或密码错误"
 
-    if st.session_state.login_error:
-        st.error(st.session_state.login_error)
+        if st.session_state.login_error:
+            st.error(st.session_state.login_error)
 
-    with st.expander("演示账号（可在 Secrets / .env 覆盖）", expanded=False):
-        for u in load_users():
-            st.caption(f"账号 `{u.username}` / 密码 `{u.password}` · {u.label}")
+        with st.expander("演示账号", expanded=False):
+            for u in load_users():
+                st.caption(f"`{u.username}` / `{u.password}` · {u.label}")
+
+        st.markdown(
+            '<div class="login-foot">Authorized lab access · 贵州茅台公告样例库</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def _hero(title: str, subtitle: str, kicker: str = "Workspace") -> None:
+    st.markdown(
+        f"""
+        <div class="hero-shell">
+          <div class="hero-kicker">{kicker}</div>
+          <div class="hero-title">{title}</div>
+          <p class="hero-sub">{subtitle}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -660,10 +931,10 @@ def refresh_correction_links() -> str:
 # Pages
 # ---------------------------------------------------------------------------
 def render_research_reader(settings, settings_error: Optional[str]) -> None:
-    st.markdown('<div class="hero-title">核心端 · 投研阅读器</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="hero-sub">完整问答、引用来源与检索切片，面向深度投研阅读。</div>',
-        unsafe_allow_html=True,
+    _hero(
+        "核心端 · 投研阅读器",
+        "完整问答、引用来源与检索切片，面向深度投研阅读。",
+        "Research Console",
     )
     if settings_error:
         st.error(f"数据库 / Secrets 配置有误：\n\n{settings_error}")
@@ -721,10 +992,10 @@ def render_research_reader(settings, settings_error: Optional[str]) -> None:
 
 
 def render_after_hours_quick(settings_error: Optional[str]) -> None:
-    st.markdown('<div class="hero-title">盘后速查</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="hero-sub">极简一问一答，适合收盘后快速核对数字。</div>',
-        unsafe_allow_html=True,
+    _hero(
+        "盘后速查",
+        "极简一问一答，适合收盘后快速核对数字。",
+        "After Hours",
     )
     if settings_error:
         st.error(settings_error)
@@ -742,53 +1013,108 @@ def render_after_hours_quick(settings_error: Optional[str]) -> None:
         _handle_qa_result(q.strip(), compact=True)
 
 
+def _desktop_ask(question: str) -> None:
+    """桌面速查：独立会话，豆包式一问一答气泡。"""
+    q = question.strip()
+    if not q:
+        return
+    st.session_state.desktop_messages.append({"role": "user", "content": q})
+    with st.spinner("正在思考…"):
+        try:
+            result = ask_question(q)
+            sources = extract_sources(result.answer)
+            display = answer_without_source_lines(result.answer)
+            st.session_state.desktop_messages.append(
+                {
+                    "role": "assistant",
+                    "content": result.answer,
+                    "display_answer": display,
+                    "sources": sources,
+                }
+            )
+        except ConfigError as exc:
+            err = f"配置错误：{exc}"
+            st.session_state.desktop_messages.append(
+                {"role": "assistant", "content": err, "display_answer": err, "sources": []}
+            )
+        except Exception as exc:
+            err = f"问答失败：{explain_db_connection_error(exc)}"
+            st.session_state.desktop_messages.append(
+                {"role": "assistant", "content": err, "display_answer": err, "sources": []}
+            )
+
+
 def render_desktop_cards(settings_error: Optional[str]) -> None:
-    st.markdown('<div class="hero-title">桌面速查</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="hero-sub">关键财务指标卡片视图（优先展示更正后数值）。</div>',
-        unsafe_allow_html=True,
-    )
+    """豆包风格：居中欢迎语 + 推荐提问 chips + 对话流 + 底部输入。"""
     if settings_error:
         st.error(settings_error)
         return
-    try:
-        cards = fetch_latest_financial_cards(limit=8)
-    except Exception as exc:
-        st.error(f"加载财务卡片失败：{exc}")
-        return
-    if not cards:
-        st.info("暂无财务数据，请先运行 `python scripts/run_parser.py` 入库。")
-        return
-    cols = st.columns(2)
-    for i, card in enumerate(cards):
-        meta = card.get("extra_metadata") or {}
-        if not isinstance(meta, dict):
-            meta = {}
-        is_corr = card.get("doc_status") == "corrected" or meta.get("is_correction")
-        val = card.get("metric_value_raw") or card.get("metric_value") or "N/A"
-        unit = card.get("unit") or ""
-        prev = meta.get("previous_value_raw")
-        cls = "metric-card corrected" if is_corr else "metric-card"
-        sub = f"报告期 {card.get('report_period') or '-'} · {card.get('document_title') or ''}"
-        if is_corr and prev:
-            sub += f" · 原值 {prev}{meta.get('previous_unit') or unit}"
-        with cols[i % 2]:
-            st.markdown(
-                f"""
-                <div class="{cls}">
-                  <div class="label">{card.get('metric_name')}</div>
-                  <div class="value">{val}{unit}</div>
-                  <div class="sub">{sub}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-            st.markdown("<div style='height:0.7rem'></div>", unsafe_allow_html=True)
+
+    DESKTOP_PROMPTS = [
+        "茅台最新净利润是多少？",
+        "茅台2026年第三季度营业收入？",
+        "茅台三季报有哪些更正？",
+        "茅台在火星设立了几家分公司？",
+    ]
+
+    pending = st.session_state.pop("_desktop_pending", None)
+    thread = st.session_state.desktop_messages
+
+    if not thread:
+        st.markdown(
+            f"""
+            <div class="doubao-stage">
+              <div class="doubao-avatar">S</div>
+              <div class="doubao-hello">有什么可以帮你的吗？</div>
+              <p class="doubao-desc">我是证券公告助手，可查茅台财报数字、更正链与公告原文依据。</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="doubao-chips">', unsafe_allow_html=True)
+        chip_cols = st.columns(2)
+        for i, prompt in enumerate(DESKTOP_PROMPTS):
+            with chip_cols[i % 2]:
+                if st.button(prompt, key=f"doubao_chip_{i}", use_container_width=True):
+                    st.session_state._desktop_pending = prompt
+                    st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="doubao-thread">', unsafe_allow_html=True)
+        for msg in thread:
+            if msg["role"] == "user":
+                render_bubble("user", msg["content"])
+            else:
+                render_bubble("assistant", msg.get("display_answer", msg["content"]))
+                render_sources(msg.get("sources") or [])
+        st.markdown("</div>", unsafe_allow_html=True)
+        c1, c2 = st.columns([5, 1])
+        with c2:
+            if st.button("新对话", use_container_width=True, key="desktop_new_chat"):
+                st.session_state.desktop_messages = []
+                st.rerun()
+
+    st.markdown('<div class="doubao-composer">', unsafe_allow_html=True)
+    with st.form("desktop_doubao_form", clear_on_submit=True):
+        q = st.text_input(
+            "提问",
+            placeholder="发消息或输入问题…",
+            label_visibility="collapsed",
+            key="desktop_doubao_q",
+        )
+        send = st.form_submit_button("发送", type="primary", use_container_width=True)
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    if pending:
+        _desktop_ask(pending)
+        st.rerun()
+    if send and q and q.strip():
+        _desktop_ask(q)
+        st.rerun()
 
 
 def render_admin(settings_error: Optional[str]) -> None:
-    st.markdown('<div class="hero-title">管理端</div>', unsafe_allow_html=True)
-    st.markdown('<div class="hero-sub">入库监控与更正链管理。</div>', unsafe_allow_html=True)
+    _hero("管理端", "入库监控与更正链管理。", "Control Room")
     if settings_error:
         st.error(settings_error)
         return
@@ -897,9 +1223,12 @@ except Exception as exc:
     settings_error = f"加载配置失败: {exc}"
 
 with st.sidebar:
-    st.markdown('<div class="nav-brand">Securities RAG</div>', unsafe_allow_html=True)
     st.markdown(
-        f'<div class="nav-hint">已登录：{st.session_state.user_label}</div>',
+        '<div class="nav-brand">Securities <span>RAG</span></div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        f'<div class="nav-hint">Signed in · {st.session_state.user_label}</div>',
         unsafe_allow_html=True,
     )
     page = st.radio(
