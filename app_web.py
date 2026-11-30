@@ -28,6 +28,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 from app.core.config import (
     ConfigError,
     apply_runtime_secrets,
+    explain_db_connection_error,
     get_settings,
     mask_database_url,
     reload_settings,
@@ -572,7 +573,8 @@ def _handle_qa_result(question: str, *, compact: bool = False) -> None:
             render_bubble("assistant", err)
             st.error(err)
         except Exception as exc:
-            err = f"问答失败：{exc}"
+            detail = explain_db_connection_error(exc)
+            err = f"问答失败：{detail}"
             if not compact:
                 st.session_state.messages.append(
                     {

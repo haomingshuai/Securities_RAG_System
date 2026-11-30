@@ -229,6 +229,27 @@ python scripts/test_chat.py
 - `茅台2026年第三季度资产总计是多少？`
 - `茅台在火星设立了几家分公司？`（应拒答）
 
+### 7. Streamlit Cloud + Supabase
+
+1. 在 Supabase 新建项目（若旧项目 DNS 失效 / 报 `tenant/user ... not found`，必须换新项目）。
+2. SQL Editor 执行：`CREATE EXTENSION IF NOT EXISTS vector;`
+3. Database → Connection string → **URI**（Direct，端口 **5432**，用户名 **postgres**）复制出来。
+4. 本地 `.env` 与 Streamlit → Settings → **Secrets** 写入（模板见 `.streamlit/secrets.toml.example`）：
+
+```toml
+DATABASE_URL = "postgresql+psycopg2://postgres:密码@db.<project-ref>.supabase.co:5432/postgres"
+DASHSCOPE_API_KEY = "sk-你的百炼密钥"
+EMBEDDING_MODEL = "qwen3.7-text-embedding-flash"
+EMBEDDING_DIM = "1024"
+LLM_MODEL = "qwen-plus"
+RAG_TOP_K = "3"
+```
+
+5. 本地对云库建表并入库：`python scripts/init_db.py` → `python scripts/run_parser.py`
+6. Streamlit Cloud 部署 `app_web.py`，保存 Secrets 后点 **Redeploy**。界面应为顶部四端切换（盘中问答 / 盘后速查 / 桌面速查 / 管理端）；若仍是旧侧边栏，说明未拉到最新提交。
+
+**不要用**错误的 pooler 串（常见坑：区域主机与项目不符、或项目已删导致 `ENOTFOUND tenant/user`）。
+
 ---
 
 ## 目录结构

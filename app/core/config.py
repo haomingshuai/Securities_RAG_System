@@ -97,7 +97,7 @@ def secret_get(secrets: Optional[Mapping[str, Any]], *keys: str) -> str:
 
 
 def normalize_database_url(url: str) -> str:
-    """规范化连接串：去空白/引号，补上 +psycopg2。"""
+    """规范化连接串：去空白/引号，补上 +psycopg2，Supabase 自动加 sslmode。"""
     url = _clean_str(url)
     if not url:
         return ""
@@ -111,7 +111,50 @@ def normalize_database_url(url: str) -> str:
         url = "postgresql://" + url[len("postgres://") :]
     if url.startswith("postgresql://") and "+psycopg2" not in url:
         url = "postgresql+psycopg2://" + url[len("postgresql://") :]
+    # Supabase 强制 SSL；缺 sslmode 时补上
+    if "supabase" in url.lower() and "sslmode=" not in url.lower():
+        url = url + ("&" if "?" in url else "?") + "sslmode=require"
     return url
+
+
+def explain_db_connection_error(exc: BaseException) -> str:
+    """把常见 Supabase / 网络错误翻译成可操作的中文提示。"""
+    msg = str(exc)
+    lower = msg.lower()
+    masked = ""
+    try:
+        masked = mask_database_url(_clean_str(os.getenv("DATABASE_URL")))
+    except Exception:
+        masked = ""
+
+    if "tenant/user" in lower and "not found" in lower:
+        return (
+            "Supabase 连接池报错：项目引用（project ref）不存在或已暂停/删除。\n"
+            "请到 Supabase → Project Settings → Database 重新复制连接串，"
+            "更新 Streamlit Secrets 的 DATABASE_URL 后重启应用。\n"
+            "推荐使用 Direct connection（端口 5432，用户名 postgres）：\n"
+            'DATABASE_URL = "postgresql+psycopg2://postgres:密码@db.<project-ref>.supabase.co:5432/postgres"\n'
+            f"当前连接预览: {masked or '(未知)'}"
+        )
+    if "could not translate host name" in lower or "name or service not known" in lower:
+        return (
+            "数据库主机名无法解析（DNS NXDOMAIN）。\n"
+            "说明 .env / Secrets 里的 Supabase 项目已删除或 project-ref 写错。\n"
+            "请新建/打开正确项目，复制 Database → Connection string → URI，"
+            "写入 Streamlit Secrets 与本地 .env，然后 Redeploy。\n"
+            f"当前连接预览: {masked or '(未知)'}"
+        )
+    if "password authentication failed" in lower:
+        return (
+            "数据库密码错误。请在 Supabase Database Settings 重置密码后，"
+            "同步更新 Streamlit Secrets 与 .env 中的 DATABASE_URL。\n"
+            "若密码含 @ # % 等特殊字符，需先做 URL 编码。"
+        )
+    if "ssl" in lower and "supabase" in (masked or "").lower():
+        return (
+            f"SSL 相关连接失败。请确认 DATABASE_URL 含 sslmode=require。\n原错误: {exc}"
+        )
+    return f"{exc}"
 
 
 def validate_database_url(url: str) -> str:
