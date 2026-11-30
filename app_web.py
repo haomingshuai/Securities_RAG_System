@@ -1,8 +1,8 @@
 """
-证券公告 RAG 问答 — Streamlit 前端（四端切换）
+证券公告 RAG 问答 — Streamlit 前端
+功能：登录页 + 四端切换（核心端 / 盘后速查 / 桌面速查 / 管理端）
 
-Usage (from project root):
-    pip install streamlit
+Usage:
     streamlit run app_web.py
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 load_dotenv(PROJECT_ROOT / ".env")
 
+from app.core.auth import authenticate, load_users, session_token
 from app.core.config import (
     ConfigError,
     apply_runtime_secrets,
@@ -38,23 +39,16 @@ from app.core.config import (
 )
 from app.core.db import SessionLocal, reset_engine
 from app.core.qa_engine import QAEngine, QAResult
-from app.models.database import Document, DocumentStatus, FinancialData
-from app.services.parser import (
-    find_original_documents,
-    supersede_original_documents,
-)
+from app.models.database import Document, DocumentStatus
+from app.services.parser import find_original_documents, supersede_original_documents
 
 
+# ---------------------------------------------------------------------------
+# Secrets bootstrap
+# ---------------------------------------------------------------------------
 def _is_missing_secrets_error(exc: BaseException) -> bool:
-    """本地无 secrets.toml 时 Streamlit 会报「未找到密钥」，应回退 .env。"""
     msg = str(exc)
-    needles = (
-        "未找到密钥",
-        "No secrets found",
-        "secrets.toml",
-        "SecretNotFound",
-        "SecretsError",
-    )
+    needles = ("未找到密钥", "No secrets found", "secrets.toml", "SecretNotFound", "SecretsError")
     return any(n in msg for n in needles) or exc.__class__.__name__ in {
         "StreamlitSecretNotFoundError",
         "SecretsError",
@@ -62,30 +56,19 @@ def _is_missing_secrets_error(exc: BaseException) -> bool:
 
 
 def _get_st_secrets():
-    """
-    尝试读取 st.secrets。
-    本地没有 secrets.toml 时返回 None（不算错误，回退 .env）。
-    """
     try:
         secrets = st.secrets
-        # 触发实际加载；无文件时这里会抛错
         _ = secrets.to_dict() if hasattr(secrets, "to_dict") else list(secrets.keys())
         return secrets
     except Exception as exc:
         if _is_missing_secrets_error(exc):
             return None
-        # 其它异常同样按「无 secrets」处理，避免阻断本地 .env
         return None
 
 
 def _bootstrap_streamlit_secrets() -> Optional[str]:
-    """
-    优先注入 st.secrets；没有 secrets.toml 时静默回退 .env。
-    仅当 secrets 存在但 DATABASE_URL 无效时，才返回错误信息。
-    """
     secrets = _get_st_secrets()
     if secrets is None:
-        # 本地开发：用 .env / 环境变量即可
         try:
             reload_settings()
             _ = resolve_database_url(None)
@@ -97,18 +80,18 @@ def _bootstrap_streamlit_secrets() -> Optional[str]:
 
     try:
         apply_runtime_secrets(secrets)
-        # secrets 里有 DATABASE_URL 才强制用它；否则继续用环境变量/.env
         if secret_get(secrets, "DATABASE_URL", "database_url"):
-            url = resolve_database_url(secrets)
-            os.environ["DATABASE_URL"] = url
+            os.environ["DATABASE_URL"] = resolve_database_url(secrets)
         else:
-            # 仍解析一次（环境变量 /.env），确保库可连
-            url = resolve_database_url(None)
-            os.environ["DATABASE_URL"] = url
-
+            os.environ["DATABASE_URL"] = resolve_database_url(None)
         api_key = resolve_dashscope_api_key(secrets)
         if api_key:
             os.environ["DASHSCOPE_API_KEY"] = api_key
+        # 登录账号也可写在 Secrets
+        for key in ("APP_USERS", "AUTH_USERNAME", "AUTH_PASSWORD"):
+            val = secret_get(secrets, key, key.lower())
+            if val:
+                os.environ[key] = val
         reset_engine()
         reload_settings()
         return None
@@ -132,15 +115,11 @@ SOURCE_PATTERN = re.compile(
     r"【来源】\s*(.+?)(?:（结构化财务数据）)?(?=\s|$)"
 )
 
-NAV_ITEMS = [
-    "核心端-投研阅读器",
-    "盘后速查",
-    "桌面速查",
-    "管理端",
-]
+NAV_ITEMS = ["核心端-投研阅读器", "盘后速查", "桌面速查", "管理端"]
+
 
 # ---------------------------------------------------------------------------
-# Page / style
+# Page config & CSS
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="证券公告智能问答",
@@ -149,211 +128,173 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-CUSTOM_CSS = """
+st.markdown(
+    """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,700;1,9..40,400&family=Source+Serif+4:opsz,wght@8..60,600;8..60,700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&display=swap');
 
-html, body, [class*="css"]  {
-  font-family: 'DM Sans', 'Segoe UI', sans-serif;
+html, body, [class*="css"] {
+  font-family: "Noto Sans SC", "DM Sans", sans-serif;
 }
-
 .stApp {
   background:
-    radial-gradient(1200px 600px at 10% -10%, #d8e8ef 0%, transparent 55%),
-    radial-gradient(900px 500px at 100% 0%, #f3e6d8 0%, transparent 50%),
-    linear-gradient(180deg, #f7f4ef 0%, #eef2f4 100%);
+    radial-gradient(1200px 600px at 10% -10%, #dbeafe 0%, transparent 55%),
+    radial-gradient(900px 500px at 100% 0%, #fef3c7 0%, transparent 50%),
+    linear-gradient(180deg, #f8fafc 0%, #eef2ff 100%);
 }
-
-footer { visibility: hidden; }
-
-.hero-title {
-  font-family: 'Source Serif 4', Georgia, serif;
-  font-size: 2.1rem;
-  font-weight: 700;
-  color: #1a2b3c;
-  letter-spacing: -0.02em;
-  margin-bottom: 0.15rem;
+section[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
 }
-.hero-sub {
-  color: #5b6b7a;
-  font-size: 0.98rem;
-  margin-bottom: 1.2rem;
-}
-
+section[data-testid="stSidebar"] * { color: #e2e8f0 !important; }
+section[data-testid="stSidebar"] .stRadio label { font-weight: 500; }
 .nav-brand {
-  font-family: 'Source Serif 4', Georgia, serif;
-  font-size: 1.15rem;
-  font-weight: 700;
-  color: #1a2b3c;
-  margin-bottom: 0.35rem;
+  font-size: 1.15rem; font-weight: 700; letter-spacing: 0.02em;
+  color: #f8fafc !important; margin-bottom: 0.2rem;
 }
-.nav-hint {
-  color: #6a7c8c;
-  font-size: 0.78rem;
-  margin-bottom: 0.8rem;
-}
-
-.chat-row { display: flex; margin: 0.85rem 0; }
-.chat-row.user { justify-content: flex-end; }
-.chat-row.assistant { justify-content: flex-start; }
-
-.bubble {
-  max-width: min(780px, 92%);
-  padding: 0.95rem 1.15rem;
-  border-radius: 18px;
-  line-height: 1.65;
-  font-size: 0.98rem;
-  box-shadow: 0 8px 24px rgba(26, 43, 60, 0.06);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.bubble.user {
-  background: linear-gradient(135deg, #1f4b63 0%, #2f6f8f 100%);
-  color: #f7fbff;
-  border-bottom-right-radius: 6px;
-}
-.bubble.assistant {
-  background: rgba(255, 255, 255, 0.92);
-  color: #1a2b3c;
-  border: 1px solid rgba(31, 75, 99, 0.08);
-  border-bottom-left-radius: 6px;
-}
-.bubble .role {
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  opacity: 0.72;
-  margin-bottom: 0.35rem;
-}
-
-.source-card {
-  margin-top: 0.75rem;
-  padding: 0.85rem 1rem;
-  border-radius: 14px;
-  background: linear-gradient(90deg, #fff7e8 0%, #fffdf8 100%);
-  border-left: 4px solid #c9852c;
-  color: #5a3d12;
-  font-size: 0.92rem;
-}
-.source-card .label {
-  font-weight: 700;
-  color: #a86410;
-  margin-right: 0.35rem;
-}
-
+.nav-hint { font-size: 0.8rem; color: #94a3b8 !important; margin-bottom: 0.8rem; }
 .meta-chip {
-  display: inline-block;
-  margin: 0.15rem 0.35rem 0.15rem 0;
-  padding: 0.2rem 0.55rem;
-  border-radius: 999px;
-  background: #e7eef3;
-  color: #355066;
-  font-size: 0.78rem;
-  font-weight: 500;
+  display: inline-block; margin: 0.15rem 0.25rem 0.15rem 0;
+  padding: 0.2rem 0.55rem; border-radius: 999px;
+  background: #1e3a5f; color: #bfdbfe !important; font-size: 0.75rem;
 }
-
-.chunk-card {
-  background: rgba(255,255,255,0.88);
-  border: 1px solid rgba(26,43,60,0.08);
-  border-radius: 14px;
-  padding: 0.9rem 1rem;
-  margin-bottom: 0.7rem;
+.hero-title {
+  font-size: 1.75rem; font-weight: 700; color: #0f172a; margin-bottom: 0.25rem;
 }
-.chunk-card h4 {
-  margin: 0 0 0.35rem 0;
-  font-size: 0.92rem;
-  color: #1f4b63;
+.hero-sub { color: #64748b; margin-bottom: 1.2rem; }
+.bubble-user, .bubble-assistant {
+  padding: 0.9rem 1.1rem; border-radius: 14px; margin: 0.55rem 0;
+  line-height: 1.55; box-shadow: 0 1px 2px rgba(15,23,42,0.06);
 }
-.chunk-card .meta {
-  color: #6a7c8c;
-  font-size: 0.78rem;
-  margin-bottom: 0.45rem;
+.bubble-user {
+  background: #1d4ed8; color: #fff; margin-left: 18%;
 }
-.chunk-card .body {
-  color: #2c3a47;
-  font-size: 0.88rem;
-  line-height: 1.55;
-  white-space: pre-wrap;
+.bubble-assistant {
+  background: #ffffff; color: #0f172a; margin-right: 12%;
+  border: 1px solid #e2e8f0;
 }
-
-.fact-row {
-  background: #eef7f2;
-  border-left: 4px solid #2f7d5b;
-  border-radius: 10px;
-  padding: 0.55rem 0.8rem;
-  margin-bottom: 0.45rem;
-  font-size: 0.88rem;
-  color: #1f4a38;
+.source-pill {
+  display: inline-block; margin: 0.2rem 0.35rem 0.2rem 0;
+  padding: 0.25rem 0.65rem; border-radius: 999px;
+  background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0;
+  font-size: 0.85rem;
 }
-
-.metric-card {
-  background: rgba(255,255,255,0.94);
-  border: 1px solid rgba(26,43,60,0.08);
-  border-radius: 16px;
-  padding: 1rem 1.1rem;
-  box-shadow: 0 10px 28px rgba(26,43,60,0.05);
-  min-height: 132px;
+.chunk-card, .fact-row, .metric-card, .stat-card {
+  background: #fff; border: 1px solid #e2e8f0; border-radius: 12px;
+  padding: 0.85rem 1rem; margin: 0.4rem 0;
 }
-.metric-card .label {
-  color: #6a7c8c;
-  font-size: 0.82rem;
-  margin-bottom: 0.35rem;
+.chunk-card h4 { margin: 0 0 0.35rem 0; font-size: 0.95rem; }
+.chunk-card .meta, .metric-card .sub, .stat-card .l { color: #64748b; font-size: 0.8rem; }
+.chunk-card .body { white-space: pre-wrap; font-size: 0.88rem; color: #334155; }
+.metric-card .label { font-size: 0.85rem; color: #475569; }
+.metric-card .value { font-size: 1.35rem; font-weight: 700; color: #0f172a; margin: 0.25rem 0; }
+.metric-card.corrected { border-color: #f59e0b; background: #fffbeb; }
+.stat-card .n { font-size: 1.5rem; font-weight: 700; color: #1d4ed8; }
+.login-wrap {
+  max-width: 420px; margin: 6vh auto 0; padding: 2rem 1.75rem;
+  background: rgba(255,255,255,0.92); border: 1px solid #e2e8f0;
+  border-radius: 18px; box-shadow: 0 20px 50px rgba(15,23,42,0.08);
 }
-.metric-card .value {
-  font-family: 'Source Serif 4', Georgia, serif;
-  font-size: 1.45rem;
-  font-weight: 700;
-  color: #1a2b3c;
-  line-height: 1.25;
+.login-brand {
+  font-size: 1.6rem; font-weight: 700; color: #0f172a; text-align: center;
 }
-.metric-card .sub {
-  margin-top: 0.45rem;
-  color: #5b6b7a;
-  font-size: 0.78rem;
-}
-.metric-card.corrected {
-  border-left: 4px solid #c9852c;
-}
-.stat-card {
-  background: rgba(255,255,255,0.94);
-  border-radius: 14px;
-  padding: 0.95rem 1rem;
-  border: 1px solid rgba(26,43,60,0.08);
-}
-.stat-card .n {
-  font-size: 1.6rem;
-  font-weight: 700;
-  color: #1f4b63;
-}
-.stat-card .l {
-  color: #6a7c8c;
-  font-size: 0.82rem;
+.login-sub {
+  text-align: center; color: #64748b; margin: 0.35rem 0 1.4rem; font-size: 0.92rem;
 }
 .quick-wrap {
-  max-width: 720px;
-  margin: 4rem auto 0 auto;
-  text-align: center;
+  background: #fff; border: 1px solid #e2e8f0; border-radius: 14px;
+  padding: 1.2rem; max-width: 720px;
 }
 </style>
-"""
-st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Auth helpers
+# ---------------------------------------------------------------------------
+def _ensure_session_keys() -> None:
+    defaults = {
+        "authenticated": False,
+        "user_name": "",
+        "user_label": "",
+        "auth_token": "",
+        "messages": [],
+        "nav_page": NAV_ITEMS[0],
+        "login_error": "",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+def do_logout() -> None:
+    st.session_state.authenticated = False
+    st.session_state.user_name = ""
+    st.session_state.user_label = ""
+    st.session_state.auth_token = ""
+    st.session_state.messages = []
+    st.session_state.login_error = ""
+
+
+def render_login_page() -> None:
+    st.markdown(
+        """
+        <div class="login-wrap">
+          <div class="login-brand">Securities RAG</div>
+          <div class="login-sub">证券公告智能问答系统 · 请先登录</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    with st.form("login_form", clear_on_submit=False):
+        username = st.text_input("账号", placeholder="请输入账号")
+        password = st.text_input("密码", type="password", placeholder="请输入密码")
+        submitted = st.form_submit_button("登录", type="primary", use_container_width=True)
+
+    if submitted:
+        user = authenticate(username, password)
+        if user:
+            st.session_state.authenticated = True
+            st.session_state.user_name = user.username
+            st.session_state.user_label = user.label
+            st.session_state.auth_token = session_token(user.username)
+            st.session_state.login_error = ""
+            st.rerun()
+        else:
+            st.session_state.login_error = "账号或密码错误"
+
+    if st.session_state.login_error:
+        st.error(st.session_state.login_error)
+
+    with st.expander("演示账号（可在 Secrets / .env 覆盖）", expanded=False):
+        for u in load_users():
+            st.caption(f"账号 `{u.username}` / 密码 `{u.password}` · {u.label}")
+
+
+# ---------------------------------------------------------------------------
+# QA helpers
 # ---------------------------------------------------------------------------
 def extract_sources(answer: str) -> list[str]:
-    sources: list[str] = []
-    for line in (answer or "").splitlines():
-        line = line.strip()
-        if "【来源】" in line:
-            sources.append(line)
-    if sources:
-        return sources
-    for m in re.finditer(r"【来源】[^。；;\n]+", answer or ""):
-        sources.append(m.group(0).strip())
-    return sources
+    found: list[str] = []
+    for m in SOURCE_PATTERN.finditer(answer or ""):
+        title = (m.group(1) or m.group(3) or "").strip()
+        page = m.group(2)
+        if not title:
+            continue
+        if page:
+            found.append(f"{title}（第{page}页）")
+        else:
+            found.append(title)
+    # unique keep order
+    seen = set()
+    out = []
+    for s in found:
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
 
 
 def answer_without_source_lines(answer: str) -> str:
@@ -362,27 +303,21 @@ def answer_without_source_lines(answer: str) -> str:
         if line.strip().startswith("【来源】"):
             continue
         lines.append(line)
-    return "\n".join(lines).strip() or answer
+    return "\n".join(lines).strip()
 
 
-def render_bubble(role: str, text: str) -> None:
-    css_role = "user" if role == "user" else "assistant"
+def render_bubble(role: str, content: str) -> None:
+    cls = "bubble-user" if role == "user" else "bubble-assistant"
     label = "你" if role == "user" else "智能助手"
     safe = (
-        text.replace("&", "&amp;")
+        (content or "")
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
-        .replace("\n", "<br>")
+        .replace("\n", "<br/>")
     )
     st.markdown(
-        f"""
-        <div class="chat-row {css_role}">
-          <div class="bubble {css_role}">
-            <div class="role">{label}</div>
-            <div>{safe}</div>
-          </div>
-        </div>
-        """,
+        f'<div class="{cls}"><strong>{label}</strong><br/>{safe}</div>',
         unsafe_allow_html=True,
     )
 
@@ -390,36 +325,25 @@ def render_bubble(role: str, text: str) -> None:
 def render_sources(sources: list[str]) -> None:
     if not sources:
         return
-    for src in sources:
-        safe = src.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        st.markdown(
-            f"""
-            <div class="source-card">
-              <span class="label">引用来源</span>{safe}
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+    pills = " ".join(f'<span class="source-pill">【来源】{s}</span>' for s in sources)
+    st.markdown(pills, unsafe_allow_html=True)
 
 
 def render_structured_facts(result: QAResult) -> None:
     facts = result.structured_facts or []
     if not facts:
         return
-    st.markdown("##### 结构化财务命中")
+    st.markdown("**结构化财务命中**")
     for fact in facts[:8]:
         val = fact.metric_value_raw or fact.metric_value or "N/A"
         unit = fact.unit or ""
-        tip = ""
-        if fact.is_correction and fact.previous_value_raw:
-            tip = f" · 原值 {fact.previous_value_raw}{fact.previous_unit or unit}"
         st.markdown(
             f"""
             <div class="fact-row">
               <strong>{fact.metric_name}</strong>
               = {val}{unit}
               · 报告期 {fact.report_period}
-              · {fact.document_title}{tip}
+              · {fact.document_title}
             </div>
             """,
             unsafe_allow_html=True,
@@ -429,20 +353,24 @@ def render_structured_facts(result: QAResult) -> None:
 def render_chunks(result: QAResult) -> None:
     contexts = result.contexts or []
     if not contexts:
-        st.caption("本次未检索到文本切片。")
         return
-    st.markdown("##### 检索到的原文切片")
+    st.markdown("**检索到的原文切片**")
     for i, ctx in enumerate(contexts, start=1):
         page = f"第{ctx.page_number}页" if ctx.page_number else "页码未知"
         pub = ctx.publish_date.isoformat() if ctx.publish_date else "发布日未知"
         period = ctx.report_period or "-"
-        preview = ctx.content.strip()
+        safe_body = (
+            ctx.content.strip()
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
         st.markdown(
             f"""
             <div class="chunk-card">
               <h4>切片 {i} · {ctx.document_title}</h4>
               <div class="meta">{page} · 发布 {pub} · 报告期 {period} · 距离 {ctx.distance:.4f}</div>
-              <div class="body">{preview.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</div>
+              <div class="body">{safe_body}</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -470,27 +398,20 @@ def ask_question(question: str) -> QAResult:
     api_key = resolve_dashscope_api_key(secrets)
     if not api_key:
         raise ConfigError(
-            "未找到 DASHSCOPE_API_KEY。请在 Streamlit Secrets 中配置：\n"
-            'DASHSCOPE_API_KEY = "sk-xxx"'
+            "未找到 DASHSCOPE_API_KEY。请在 Streamlit Secrets / .env 中配置。"
         )
     settings.dashscope_api_key = api_key
-    try:
-        db_url = resolve_database_url(secrets)
-        os.environ["DATABASE_URL"] = db_url
-    except ConfigError:
-        raise
+    db_url = resolve_database_url(secrets)
+    os.environ["DATABASE_URL"] = db_url
     try:
         session = SessionLocal(secrets=secrets)
-    except ConfigError:
-        raise
     except Exception as exc:
         raise ConfigError(
             f"数据库连接失败: {exc}\n"
             f"DATABASE_URL 预览: {mask_database_url(os.getenv('DATABASE_URL', ''))}"
         ) from exc
     try:
-        engine = QAEngine(session=session, settings=settings)
-        return engine.ask(question)
+        return QAEngine(session=session, settings=settings).ask(question)
     finally:
         session.close()
 
@@ -590,6 +511,9 @@ def _handle_qa_result(question: str, *, compact: bool = False) -> None:
             st.error(err)
 
 
+# ---------------------------------------------------------------------------
+# Data fetchers
+# ---------------------------------------------------------------------------
 def fetch_latest_financial_cards(limit: int = 8) -> list[dict[str, Any]]:
     session = open_db_session()
     try:
@@ -597,14 +521,9 @@ def fetch_latest_financial_cards(limit: int = 8) -> list[dict[str, Any]]:
             text(
                 """
                 SELECT DISTINCT ON (f.metric_name)
-                  f.metric_name,
-                  f.metric_value,
-                  f.metric_value_raw,
-                  f.unit,
-                  f.report_period,
-                  f.extra_metadata,
-                  d.title AS document_title,
-                  d.status::text AS doc_status
+                  f.metric_name, f.metric_value, f.metric_value_raw, f.unit,
+                  f.report_period, f.extra_metadata,
+                  d.title AS document_title, d.status::text AS doc_status
                 FROM financial_data f
                 JOIN documents d ON d.id = f.document_id
                 WHERE d.status <> 'superseded'
@@ -649,18 +568,14 @@ def fetch_ingest_stats() -> dict[str, Any]:
             ),
             {"since": today - timedelta(days=13)},
         ).mappings().all()
-
         status_rows = session.execute(
             text(
                 """
                 SELECT status::text AS status, count(*) AS n
-                FROM documents
-                GROUP BY status
-                ORDER BY status
+                FROM documents GROUP BY status ORDER BY status
                 """
             )
         ).mappings().all()
-
         totals = session.execute(
             text(
                 """
@@ -673,7 +588,6 @@ def fetch_ingest_stats() -> dict[str, Any]:
                 """
             )
         ).mappings().one()
-
         return {
             "daily": [dict(r) for r in day_rows],
             "status": [dict(r) for r in status_rows],
@@ -690,12 +604,9 @@ def fetch_correction_chain() -> list[dict[str, Any]]:
             text(
                 """
                 SELECT
-                  c.id AS correction_id,
-                  c.title AS correction_title,
-                  c.report_period,
-                  c.original_doc_id,
-                  o.title AS original_title,
-                  o.status::text AS original_status
+                  c.id AS correction_id, c.title AS correction_title,
+                  c.report_period, c.original_doc_id,
+                  o.title AS original_title, o.status::text AS original_status
                 FROM documents c
                 LEFT JOIN documents o ON o.id = c.original_doc_id
                 WHERE c.status = 'corrected'
@@ -709,7 +620,6 @@ def fetch_correction_chain() -> list[dict[str, Any]]:
 
 
 def refresh_correction_links() -> str:
-    """对已入库更正公告重新挂接原报告并标记 superseded。"""
     session = open_db_session()
     try:
         corrections = (
@@ -724,7 +634,6 @@ def refresh_correction_links() -> str:
             originals = find_original_documents(
                 session, corr.company_id, corr.report_period
             )
-            # 也包含已 superseded 但同报告期的原文，便于重挂
             if not originals and corr.report_period:
                 originals = (
                     session.query(Document)
@@ -748,7 +657,7 @@ def refresh_correction_links() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Page renderers
+# Pages
 # ---------------------------------------------------------------------------
 def render_research_reader(settings, settings_error: Optional[str]) -> None:
     st.markdown('<div class="hero-title">核心端 · 投研阅读器</div>', unsafe_allow_html=True)
@@ -799,9 +708,8 @@ def render_research_reader(settings, settings_error: Optional[str]) -> None:
                         )
                 if not facts and not chunks:
                     st.caption("无检索依据。")
-                tf = msg.get("time_filter")
-                if tf:
-                    st.caption(f"时间过滤：{tf}")
+                if msg.get("time_filter"):
+                    st.caption(f"时间过滤：{msg['time_filter']}")
 
     pending = st.session_state.pop("_pending_question", None)
     question = st.chat_input("请输入关于贵州茅台公告的问题…") or pending
@@ -821,7 +729,6 @@ def render_after_hours_quick(settings_error: Optional[str]) -> None:
     if settings_error:
         st.error(settings_error)
         return
-
     st.markdown('<div class="quick-wrap">', unsafe_allow_html=True)
     q = st.text_input(
         "速查问题",
@@ -829,7 +736,7 @@ def render_after_hours_quick(settings_error: Optional[str]) -> None:
         label_visibility="collapsed",
         key="after_hours_q",
     )
-    go = st.button("速查", type="primary", use_container_width=False)
+    go = st.button("速查", type="primary")
     st.markdown("</div>", unsafe_allow_html=True)
     if go and q.strip():
         _handle_qa_result(q.strip(), compact=True)
@@ -844,17 +751,14 @@ def render_desktop_cards(settings_error: Optional[str]) -> None:
     if settings_error:
         st.error(settings_error)
         return
-
     try:
         cards = fetch_latest_financial_cards(limit=8)
     except Exception as exc:
         st.error(f"加载财务卡片失败：{exc}")
         return
-
     if not cards:
         st.info("暂无财务数据，请先运行 `python scripts/run_parser.py` 入库。")
         return
-
     cols = st.columns(2)
     for i, card in enumerate(cards):
         meta = card.get("extra_metadata") or {}
@@ -884,14 +788,10 @@ def render_desktop_cards(settings_error: Optional[str]) -> None:
 
 def render_admin(settings_error: Optional[str]) -> None:
     st.markdown('<div class="hero-title">管理端</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="hero-sub">入库监控与更正链管理。</div>',
-        unsafe_allow_html=True,
-    )
+    st.markdown('<div class="hero-sub">入库监控与更正链管理。</div>', unsafe_allow_html=True)
     if settings_error:
         st.error(settings_error)
         return
-
     try:
         stats = fetch_ingest_stats()
         chain = fetch_correction_chain()
@@ -923,10 +823,7 @@ def render_admin(settings_error: Optional[str]) -> None:
     daily = stats["daily"]
     if daily:
         st.dataframe(
-            [
-                {"日期": str(r["d"]), "入库公告数": int(r["n"])}
-                for r in daily
-            ],
+            [{"日期": str(r["d"]), "入库公告数": int(r["n"])} for r in daily],
             use_container_width=True,
             hide_index=True,
         )
@@ -948,8 +845,7 @@ def render_admin(settings_error: Optional[str]) -> None:
     with col_a:
         if st.button("刷新更正链关联", type="primary", use_container_width=True):
             try:
-                msg = refresh_correction_links()
-                st.success(msg)
+                st.success(refresh_correction_links())
                 st.rerun()
             except Exception as exc:
                 st.error(f"刷新失败：{exc}")
@@ -983,12 +879,13 @@ def render_admin(settings_error: Optional[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Session / Sidebar nav
+# Main
 # ---------------------------------------------------------------------------
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "nav_page" not in st.session_state:
-    st.session_state.nav_page = NAV_ITEMS[0]
+_ensure_session_keys()
+
+if not st.session_state.authenticated:
+    render_login_page()
+    st.stop()
 
 settings = None
 settings_error = _bootstrap_error
@@ -1002,7 +899,7 @@ except Exception as exc:
 with st.sidebar:
     st.markdown('<div class="nav-brand">Securities RAG</div>', unsafe_allow_html=True)
     st.markdown(
-        '<div class="nav-hint">左侧切换业务端 · 右侧查看内容</div>',
+        f'<div class="nav-hint">已登录：{st.session_state.user_label}</div>',
         unsafe_allow_html=True,
     )
     page = st.radio(
@@ -1032,12 +929,11 @@ with st.sidebar:
     if page == "核心端-投研阅读器":
         st.markdown("---")
         st.markdown("**试试这样问**")
-        examples = [
+        for ex in [
             "茅台最新净利润是多少？",
             "茅台2026年第三季度净利润是多少？",
             "茅台在火星设立了几家分公司？",
-        ]
-        for ex in examples:
+        ]:
             if st.button(ex, use_container_width=True, key=f"ex_{ex}"):
                 st.session_state._pending_question = ex
                 st.rerun()
@@ -1045,10 +941,11 @@ with st.sidebar:
             st.session_state.messages = []
             st.rerun()
 
+    st.markdown("---")
+    if st.button("退出登录", use_container_width=True):
+        do_logout()
+        st.rerun()
 
-# ---------------------------------------------------------------------------
-# Main router
-# ---------------------------------------------------------------------------
 if page == "核心端-投研阅读器":
     render_research_reader(settings, settings_error)
 elif page == "盘后速查":
