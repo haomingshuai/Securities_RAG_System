@@ -25,7 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 load_dotenv(PROJECT_ROOT / ".env")
 
-from app.core.auth import authenticate, load_users, session_token
+from app.core.auth import ROLE_ADMIN, authenticate, load_users, session_token
 from app.core.config import (
     ConfigError,
     apply_runtime_secrets,
@@ -115,7 +115,15 @@ SOURCE_PATTERN = re.compile(
     r"【来源】\s*(.+?)(?:（结构化财务数据）)?(?=\s|$)"
 )
 
-NAV_ITEMS = ["核心端-投研阅读器", "盘后速查", "桌面速查", "管理端"]
+NAV_BASE = ["核心端-投研阅读器", "盘后速查"]
+NAV_ADMIN = "管理端"
+
+
+def nav_items_for_role(is_admin: bool) -> list[str]:
+    items = list(NAV_BASE)
+    if is_admin:
+        items.append(NAV_ADMIN)
+    return items
 
 
 # ---------------------------------------------------------------------------
@@ -461,11 +469,13 @@ def _ensure_session_keys() -> None:
         "authenticated": False,
         "user_name": "",
         "user_label": "",
+        "user_role": "",
         "auth_token": "",
         "messages": [],
         "desktop_messages": [],
-        "nav_page": NAV_ITEMS[0],
+        "nav_page": NAV_BASE[0],
         "login_error": "",
+        "desktop_popup": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -476,10 +486,16 @@ def do_logout() -> None:
     st.session_state.authenticated = False
     st.session_state.user_name = ""
     st.session_state.user_label = ""
+    st.session_state.user_role = ""
     st.session_state.auth_token = ""
     st.session_state.messages = []
     st.session_state.desktop_messages = []
     st.session_state.login_error = ""
+    st.session_state.desktop_popup = False
+
+
+def current_user_is_admin() -> bool:
+    return st.session_state.get("user_role") == ROLE_ADMIN
 
 
 def render_login_page() -> None:
@@ -512,8 +528,10 @@ def render_login_page() -> None:
                 st.session_state.authenticated = True
                 st.session_state.user_name = user.username
                 st.session_state.user_label = user.label
+                st.session_state.user_role = user.role
                 st.session_state.auth_token = session_token(user.username)
                 st.session_state.login_error = ""
+                st.session_state.nav_page = NAV_BASE[0]
                 st.rerun()
             else:
                 st.session_state.login_error = "账号或密码错误"
@@ -523,7 +541,8 @@ def render_login_page() -> None:
 
         with st.expander("演示账号", expanded=False):
             for u in load_users():
-                st.caption(f"`{u.username}` / `{u.password}` · {u.label}")
+                role_zh = "管理员（可进管理端）" if u.is_admin else "普通用户"
+                st.caption(f"`{u.username}` / `{u.password}` · {u.label} · {role_zh}")
 
         st.markdown(
             '<div class="login-foot">Authorized lab access · 贵州茅台公告样例库</div>',
@@ -1044,8 +1063,9 @@ def _desktop_ask(question: str) -> None:
             )
 
 
-def render_desktop_cards(settings_error: Optional[str]) -> None:
-    """豆包风格：居中欢迎语 + 推荐提问 chips + 对话流 + 底部输入。"""
+@st.dialog("桌面速查", width="large")
+def render_desktop_popup(settings_error: Optional[str]) -> None:
+    """豆包风格小窗：欢迎语 + 推荐提问 + 对话 + 输入。"""
     if settings_error:
         st.error(settings_error)
         return
@@ -1062,39 +1082,34 @@ def render_desktop_cards(settings_error: Optional[str]) -> None:
 
     if not thread:
         st.markdown(
-            f"""
-            <div class="doubao-stage">
-              <div class="doubao-avatar">S</div>
-              <div class="doubao-hello">有什么可以帮你的吗？</div>
-              <p class="doubao-desc">我是证券公告助手，可查茅台财报数字、更正链与公告原文依据。</p>
+            """
+            <div style="text-align:center;padding:0.4rem 0 0.8rem;">
+              <div class="doubao-avatar" style="margin:0 auto 0.8rem;">S</div>
+              <div class="doubao-hello" style="font-size:1.55rem;">有什么可以帮你的吗？</div>
+              <p class="doubao-desc" style="margin:0.35rem auto 0.9rem;">点推荐问题或直接输入，小窗内即可互动。</p>
             </div>
             """,
             unsafe_allow_html=True,
         )
-        st.markdown('<div class="doubao-chips">', unsafe_allow_html=True)
         chip_cols = st.columns(2)
         for i, prompt in enumerate(DESKTOP_PROMPTS):
             with chip_cols[i % 2]:
                 if st.button(prompt, key=f"doubao_chip_{i}", use_container_width=True):
                     st.session_state._desktop_pending = prompt
                     st.rerun()
-        st.markdown("</div>", unsafe_allow_html=True)
     else:
-        st.markdown('<div class="doubao-thread">', unsafe_allow_html=True)
         for msg in thread:
             if msg["role"] == "user":
                 render_bubble("user", msg["content"])
             else:
                 render_bubble("assistant", msg.get("display_answer", msg["content"]))
                 render_sources(msg.get("sources") or [])
-        st.markdown("</div>", unsafe_allow_html=True)
-        c1, c2 = st.columns([5, 1])
-        with c2:
+        b1, b2 = st.columns([3, 1])
+        with b2:
             if st.button("新对话", use_container_width=True, key="desktop_new_chat"):
                 st.session_state.desktop_messages = []
                 st.rerun()
 
-    st.markdown('<div class="doubao-composer">', unsafe_allow_html=True)
     with st.form("desktop_doubao_form", clear_on_submit=True):
         q = st.text_input(
             "提问",
@@ -1103,7 +1118,6 @@ def render_desktop_cards(settings_error: Optional[str]) -> None:
             key="desktop_doubao_q",
         )
         send = st.form_submit_button("发送", type="primary", use_container_width=True)
-    st.markdown("</div>", unsafe_allow_html=True)
 
     if pending:
         _desktop_ask(pending)
@@ -1222,24 +1236,32 @@ except ConfigError as exc:
 except Exception as exc:
     settings_error = f"加载配置失败: {exc}"
 
+is_admin = current_user_is_admin()
+menu_items = nav_items_for_role(is_admin)
+if st.session_state.nav_page not in menu_items:
+    st.session_state.nav_page = NAV_BASE[0]
+
 with st.sidebar:
     st.markdown(
         '<div class="nav-brand">Securities <span>RAG</span></div>',
         unsafe_allow_html=True,
     )
+    role_hint = "管理员" if is_admin else "普通用户"
     st.markdown(
-        f'<div class="nav-hint">Signed in · {st.session_state.user_label}</div>',
+        f'<div class="nav-hint">Signed in · {st.session_state.user_label} · {role_hint}</div>',
         unsafe_allow_html=True,
     )
     page = st.radio(
         "功能菜单",
-        NAV_ITEMS,
-        index=NAV_ITEMS.index(st.session_state.nav_page)
-        if st.session_state.nav_page in NAV_ITEMS
-        else 0,
+        menu_items,
+        index=menu_items.index(st.session_state.nav_page),
         label_visibility="collapsed",
     )
     st.session_state.nav_page = page
+
+    # 桌面速查：独立按钮 → 弹出互动小窗
+    if st.button("🖥 桌面速查（小窗）", use_container_width=True, key="open_desktop_popup"):
+        st.session_state.desktop_popup = True
 
     st.markdown("---")
     st.markdown("### 系统状态")
@@ -1249,6 +1271,7 @@ with st.sidebar:
             <span class="meta-chip">Embedding · {settings.embedding_model}</span>
             <span class="meta-chip">LLM · {settings.llm_model}</span>
             <span class="meta-chip">Top-K · {settings.rag_top_k}</span>
+            <span class="meta-chip">角色 · {"admin" if is_admin else "user"}</span>
             """,
             unsafe_allow_html=True,
         )
@@ -1275,11 +1298,17 @@ with st.sidebar:
         do_logout()
         st.rerun()
 
+# 弹出桌面速查小窗
+if st.session_state.get("desktop_popup"):
+    st.session_state.desktop_popup = False
+    render_desktop_popup(settings_error)
+
 if page == "核心端-投研阅读器":
     render_research_reader(settings, settings_error)
 elif page == "盘后速查":
     render_after_hours_quick(settings_error)
-elif page == "桌面速查":
-    render_desktop_cards(settings_error)
-elif page == "管理端":
-    render_admin(settings_error)
+elif page == NAV_ADMIN:
+    if not is_admin:
+        st.error("当前账号无权访问管理端，请使用管理员账号登录（如 admin）。")
+    else:
+        render_admin(settings_error)

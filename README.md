@@ -221,17 +221,17 @@ streamlit run app_web.py
 
 | 账号 | 密码 | 角色 |
 |---|---|---|
-| `admin` | `admin123` | 管理员 |
-| `analyst` | `analyst123` | 投研分析师 |
+| `admin` | `admin123` | 管理员（可进管理端） |
+| `analyst` | `analyst123` | 普通用户（无管理端） |
 
-可在 `.env` / Streamlit Secrets 用 `APP_USERS=user:pass:显示名,...` 覆盖。
+可在 `.env` / Streamlit Secrets 用 `APP_USERS=user:pass:显示名:角色,...` 覆盖（角色=`admin`/`user`）。
 
-登录后左侧四端菜单：
+登录后菜单：
 
 1. **核心端-投研阅读器** — 完整问答 + 来源 + 切片  
 2. **盘后速查** — 极简搜索框  
-3. **桌面速查** — 财务指标卡片  
-4. **管理端** — 入库统计 + 更正链管理
+3. **桌面速查（小窗）** — 侧边栏按钮弹出豆包式互动窗  
+4. **管理端** — 仅管理员可见：入库统计 + 更正链管理
 
 ### 6. 命令行联调（可选）
 
@@ -262,7 +262,7 @@ RAG_TOP_K = "3"
 ```
 
 5. 本地对云库建表并入库：`python scripts/init_db.py` → `python scripts/run_parser.py`
-6. Streamlit Cloud 部署 `app_web.py`，保存 Secrets 后点 **Redeploy**。界面应为顶部四端切换（盘中问答 / 盘后速查 / 桌面速查 / 管理端）；若仍是旧侧边栏，说明未拉到最新提交。
+6. Streamlit Cloud 部署 `app_web.py`，Secrets 里补上 `APP_USERS`（含 `:admin` / `:user` 角色）后点 **Redeploy**。侧边栏：核心端 / 盘后速查 /「桌面速查（小窗）」按钮；管理端仅管理员可见。
 
 **不要用**错误的 pooler 串（常见坑：区域主机与项目不符、或项目已删导致 `ENOTFOUND tenant/user`）。
 
