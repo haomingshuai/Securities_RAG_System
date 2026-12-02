@@ -8,14 +8,18 @@ Usage:
 
 from __future__ import annotations
 
+import hmac
+import json
 import os
 import re
 import sys
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlencode
 
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from sqlalchemy import text
 
@@ -117,6 +121,12 @@ SOURCE_PATTERN = re.compile(
 
 NAV_BASE = ["核心端-投研阅读器", "盘后速查"]
 NAV_ADMIN = "管理端"
+DESKTOP_PROMPTS = [
+    "茅台最新净利润是多少？",
+    "茅台2026年第三季度营业收入？",
+    "茅台三季报有哪些更正？",
+    "茅台在火星设立了几家分公司？",
+]
 
 
 def nav_items_for_role(is_admin: bool) -> list[str]:
@@ -126,14 +136,31 @@ def nav_items_for_role(is_admin: bool) -> list[str]:
     return items
 
 
+def _query_get(name: str, default: str = "") -> str:
+    try:
+        val = st.query_params.get(name, default)
+    except Exception:
+        return default
+    if isinstance(val, (list, tuple)):
+        return str(val[0] if val else default)
+    return str(val or default)
+
+
+def is_desktop_mode() -> bool:
+    return _query_get("mode").strip().lower() == "desktop"
+
+
+_DESKTOP_MODE = is_desktop_mode()
+
+
 # ---------------------------------------------------------------------------
 # Page config & CSS
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Securities RAG · 证券公告智能问答",
+    page_title="桌面速查 · Securities RAG" if _DESKTOP_MODE else "Securities RAG · 证券公告智能问答",
     page_icon="◆",
-    layout="wide",
-    initial_sidebar_state="expanded",
+    layout="centered" if _DESKTOP_MODE else "wide",
+    initial_sidebar_state="collapsed" if _DESKTOP_MODE else "expanded",
 )
 
 st.markdown(
@@ -460,6 +487,31 @@ div[data-testid="stFormSubmitButton"] button:hover {
     unsafe_allow_html=True,
 )
 
+if _DESKTOP_MODE:
+    st.markdown(
+        """
+<style>
+[data-testid="stSidebar"],
+[data-testid="stSidebarCollapsedControl"],
+[data-testid="stToolbar"],
+header[data-testid="stHeader"],
+#MainMenu, footer { display: none !important; visibility: hidden; }
+.block-container {
+  padding-top: 0.8rem !important;
+  padding-bottom: 1rem !important;
+  max-width: 460px !important;
+}
+section.main > div { padding-left: 0.4rem; padding-right: 0.4rem; }
+.desktop-float-bar {
+  display:flex; align-items:center; justify-content:space-between;
+  gap:0.5rem; margin-bottom:0.55rem; color:#8b9bb4; font-size:0.78rem;
+}
+.desktop-float-bar strong { color:#e8d5a3; font-weight:600; letter-spacing:0.04em; }
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Auth helpers
@@ -475,7 +527,7 @@ def _ensure_session_keys() -> None:
         "desktop_messages": [],
         "nav_page": NAV_BASE[0],
         "login_error": "",
-        "desktop_popup": False,
+        "launch_desktop_window": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -491,11 +543,88 @@ def do_logout() -> None:
     st.session_state.messages = []
     st.session_state.desktop_messages = []
     st.session_state.login_error = ""
-    st.session_state.desktop_popup = False
+    st.session_state.launch_desktop_window = False
 
 
 def current_user_is_admin() -> bool:
     return st.session_state.get("user_role") == ROLE_ADMIN
+
+
+def _apply_login(user) -> None:
+    st.session_state.authenticated = True
+    st.session_state.user_name = user.username
+    st.session_state.user_label = user.label
+    st.session_state.user_role = user.role
+    st.session_state.auth_token = session_token(user.username)
+    st.session_state.login_error = ""
+    st.session_state.nav_page = NAV_BASE[0]
+
+
+def try_desktop_token_login() -> bool:
+    """独立桌面窗用 u/t 参数免二次登录。"""
+    username = _query_get("u").strip()
+    token = _query_get("t").strip()
+    if not username or not token:
+        return False
+    expected = session_token(username)
+    if not hmac.compare_digest(expected, token):
+        return False
+    for user in load_users():
+        if hmac.compare_digest(user.username, username):
+            _apply_login(user)
+            return True
+    return False
+
+
+def desktop_query_string(username: str, token: str) -> str:
+    return urlencode({"mode": "desktop", "u": username, "t": token})
+
+
+def open_desktop_os_window(username: str, token: str) -> None:
+    """在系统层打开可拖动的独立小窗（可放到桌面任意位置）。"""
+    qs = desktop_query_string(username, token)
+    payload = {
+        "qs": qs,
+        "title": "securities_desktop_qa",
+        "features": (
+            "width=440,height=780,left=64,top=64,"
+            "menubar=no,toolbar=no,location=no,status=no,"
+            "resizable=yes,scrollbars=yes"
+        ),
+    }
+    components.html(
+        f"""
+<!DOCTYPE html>
+<html><body style="margin:0;background:transparent;">
+<script>
+(function() {{
+  const cfg = {json.dumps(payload, ensure_ascii=False)};
+  const topWin = window.top || window.parent || window;
+  let opened = null;
+  try {{
+    const base = new URL(topWin.location.href);
+    base.search = '?' + cfg.qs;
+    opened = topWin.open(base.toString(), cfg.title, cfg.features);
+  }} catch (err) {{
+    opened = null;
+  }}
+  const tip = document.createElement('div');
+  tip.style.cssText = 'font:12px/1.4 Sora,Noto Sans SC,sans-serif;padding:2px 0;';
+  if (opened) {{
+    tip.style.color = '#8b9bb4';
+    tip.textContent = '已打开系统级桌面窗，可拖到任意屏幕/桌面位置；可置顶或贴边。';
+    try {{ opened.focus(); }} catch (e) {{}}
+  }} else {{
+    tip.style.color = '#c4a35a';
+    tip.textContent = '弹窗被浏览器拦截：请允许本站弹出窗口后，再点一次「打开桌面悬浮窗」。';
+  }}
+  document.body.appendChild(tip);
+}})();
+</script>
+</body></html>
+""",
+        height=28,
+    )
 
 
 def render_login_page() -> None:
@@ -525,13 +654,7 @@ def render_login_page() -> None:
         if submitted:
             user = authenticate(username, password)
             if user:
-                st.session_state.authenticated = True
-                st.session_state.user_name = user.username
-                st.session_state.user_label = user.label
-                st.session_state.user_role = user.role
-                st.session_state.auth_token = session_token(user.username)
-                st.session_state.login_error = ""
-                st.session_state.nav_page = NAV_BASE[0]
+                _apply_login(user)
                 st.rerun()
             else:
                 st.session_state.login_error = "账号或密码错误"
@@ -1063,22 +1186,27 @@ def _desktop_ask(question: str) -> None:
             )
 
 
-@st.dialog("桌面速查", width="large")
-def render_desktop_popup(settings_error: Optional[str]) -> None:
-    """豆包风格小窗：欢迎语 + 推荐提问 + 对话 + 输入。"""
+def render_desktop_widget(settings_error: Optional[str], *, standalone: bool = False) -> None:
+    """豆包风格桌面速查：独立系统窗 / 页面内均可互动。"""
+    if standalone:
+        label = st.session_state.get("user_label") or st.session_state.get("user_name") or "访客"
+        st.markdown(
+            f"""
+            <div class="desktop-float-bar">
+              <strong>桌面速查</strong>
+              <span>{label} · 可拖到桌面任意位置</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     if settings_error:
         st.error(settings_error)
         return
 
-    DESKTOP_PROMPTS = [
-        "茅台最新净利润是多少？",
-        "茅台2026年第三季度营业收入？",
-        "茅台三季报有哪些更正？",
-        "茅台在火星设立了几家分公司？",
-    ]
-
     pending = st.session_state.pop("_desktop_pending", None)
     thread = st.session_state.desktop_messages
+    key_prefix = "desk_os" if standalone else "desk_in"
 
     if not thread:
         st.markdown(
@@ -1086,7 +1214,7 @@ def render_desktop_popup(settings_error: Optional[str]) -> None:
             <div style="text-align:center;padding:0.4rem 0 0.8rem;">
               <div class="doubao-avatar" style="margin:0 auto 0.8rem;">S</div>
               <div class="doubao-hello" style="font-size:1.55rem;">有什么可以帮你的吗？</div>
-              <p class="doubao-desc" style="margin:0.35rem auto 0.9rem;">点推荐问题或直接输入，小窗内即可互动。</p>
+              <p class="doubao-desc" style="margin:0.35rem auto 0.9rem;">点推荐问题或直接输入；本窗是系统级窗口，可拖到桌面。</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1094,7 +1222,7 @@ def render_desktop_popup(settings_error: Optional[str]) -> None:
         chip_cols = st.columns(2)
         for i, prompt in enumerate(DESKTOP_PROMPTS):
             with chip_cols[i % 2]:
-                if st.button(prompt, key=f"doubao_chip_{i}", use_container_width=True):
+                if st.button(prompt, key=f"{key_prefix}_chip_{i}", use_container_width=True):
                     st.session_state._desktop_pending = prompt
                     st.rerun()
     else:
@@ -1106,16 +1234,16 @@ def render_desktop_popup(settings_error: Optional[str]) -> None:
                 render_sources(msg.get("sources") or [])
         b1, b2 = st.columns([3, 1])
         with b2:
-            if st.button("新对话", use_container_width=True, key="desktop_new_chat"):
+            if st.button("新对话", use_container_width=True, key=f"{key_prefix}_new_chat"):
                 st.session_state.desktop_messages = []
                 st.rerun()
 
-    with st.form("desktop_doubao_form", clear_on_submit=True):
+    with st.form(f"{key_prefix}_doubao_form", clear_on_submit=True):
         q = st.text_input(
             "提问",
             placeholder="发消息或输入问题…",
             label_visibility="collapsed",
-            key="desktop_doubao_q",
+            key=f"{key_prefix}_doubao_q",
         )
         send = st.form_submit_button("发送", type="primary", use_container_width=True)
 
@@ -1223,6 +1351,25 @@ def render_admin(settings_error: Optional[str]) -> None:
 # ---------------------------------------------------------------------------
 _ensure_session_keys()
 
+# 独立桌面悬浮窗：系统级窗口，可拖到桌面
+if _DESKTOP_MODE:
+    if not st.session_state.authenticated:
+        if not try_desktop_token_login():
+            st.warning("桌面速查窗未授权，请从主站点击「打开桌面悬浮窗」，或在此登录。")
+            render_login_page()
+            st.stop()
+
+    settings_error = _bootstrap_error
+    try:
+        get_engine_session()
+    except ConfigError as exc:
+        settings_error = str(exc)
+    except Exception as exc:
+        settings_error = f"加载配置失败: {exc}"
+
+    render_desktop_widget(settings_error, standalone=True)
+    st.stop()
+
 if not st.session_state.authenticated:
     render_login_page()
     st.stop()
@@ -1259,9 +1406,15 @@ with st.sidebar:
     )
     st.session_state.nav_page = page
 
-    # 桌面速查：独立按钮 → 弹出互动小窗
-    if st.button("🖥 桌面速查（小窗）", use_container_width=True, key="open_desktop_popup"):
-        st.session_state.desktop_popup = True
+    # 打开系统级桌面窗（可拖出浏览器、放到桌面）
+    if st.button("🖥 打开桌面悬浮窗", use_container_width=True, key="open_desktop_os_window"):
+        st.session_state.launch_desktop_window = True
+    st.caption("独立系统窗口 · 可拖到桌面任意位置")
+
+    if st.session_state.get("launch_desktop_window"):
+        st.session_state.launch_desktop_window = False
+        token = st.session_state.auth_token or session_token(st.session_state.user_name)
+        open_desktop_os_window(st.session_state.user_name, token)
 
     st.markdown("---")
     st.markdown("### 系统状态")
@@ -1297,11 +1450,6 @@ with st.sidebar:
     if st.button("退出登录", use_container_width=True):
         do_logout()
         st.rerun()
-
-# 弹出桌面速查小窗
-if st.session_state.get("desktop_popup"):
-    st.session_state.desktop_popup = False
-    render_desktop_popup(settings_error)
 
 if page == "核心端-投研阅读器":
     render_research_reader(settings, settings_error)
